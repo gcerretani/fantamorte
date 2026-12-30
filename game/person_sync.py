@@ -137,6 +137,7 @@ def sync_person_from_entity(
                     return getattr(person, 'death', None), False
                 for wm_field in WikipediaPerson.ALIVE_WATERMARK_FIELDS:
                     setattr(person, wm_field, locked_row[wm_field])
+                person._capture_watermark_snapshot()
 
             sync_update_fields = _apply_entity_fields(person, entity)
             person.save(update_fields=sync_update_fields)

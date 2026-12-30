@@ -208,7 +208,8 @@ def _parse_time_claim_conservative(claim):
     val = dv.get('value', {})
     if not isinstance(val, dict):
         return None
-    if val.get('before') not in (None, 0):
+    before = val.get('before', 0)
+    if before is not None and (isinstance(before, bool) or before != 0):
         return None
     return parse_wikidata_time_conservative(val.get('time', ''), val.get('precision'))
 
@@ -638,6 +639,26 @@ class WikidataClient:
     # con --force (niente rotazione a fette) il pool può superare facilmente
     # questa soglia su un'istanza con molte leghe storiche.
     DEATH_CHECK_CHUNK_SIZE = 200
+    WBGETENTITIES_BATCH = 50
+
+    def _fetch_claims_batch(self, qids):
+        """Recupera i claim completi (inclusi `before` e qualificatori) via wbgetentities."""
+        claims_by_qid = {}
+        unique_qids = list(dict.fromkeys(qids))
+        for i in range(0, len(unique_qids), self.WBGETENTITIES_BATCH):
+            chunk = unique_qids[i:i + self.WBGETENTITIES_BATCH]
+            data = self._get('https://www.wikidata.org/w/api.php', {
+                'action': 'wbgetentities',
+                'ids': '|'.join(chunk),
+                'props': 'claims',
+                'format': 'json',
+            })
+            entities = data.get('entities', {})
+            for qid in chunk:
+                entity = entities.get(qid, {})
+                if isinstance(entity, dict):
+                    claims_by_qid[qid] = entity.get('claims', {})
+        return claims_by_qid
 
     def check_deaths_batch(self, wikidata_ids):
         """QID, tra quelli passati, che su Wikidata hanno una data di morte."""
@@ -659,13 +680,18 @@ class WikidataClient:
     def check_alive_evidence_batch(self, wikidata_ids, *, today=None):
         """QID con prova di vita `P1317` (floruit) e relativa precisione conservativa.
 
+        Usa WDQS come pre-filtro veloce e valida poi i claim JSON originali via
+        `wbgetentities` (`props=claims`) con lo stesso parser conservativo usato
+        da `get_entity()` (inclusa la tolleranza `before` non esposta in RDF).
+
         Ritorna `{qid: {'date', 'precision', 'source', 'source_id'}}`.
         """
         qids = [q for q in wikidata_ids if re.fullmatch(r'Q\d+', str(q))]
         if not qids:
             return {}
         today = today or timezone.localdate()
-        evidence = {}
+        candidate_qids = []
+        seen_candidates = set()
         for i in range(0, len(qids), self.DEATH_CHECK_CHUNK_SIZE):
             chunk = qids[i:i + self.DEATH_CHECK_CHUNK_SIZE]
             values = ' '.join(f'wd:{qid}' for qid in chunk)
@@ -673,7 +699,7 @@ class WikidataClient:
             data = self._sparql(query)
             for binding in data.get('results', {}).get('bindings', []):
                 qid = binding.get('item', {}).get('value', '').split('/')[-1]
-                if not qid:
+                if not qid or qid in seen_candidates:
                     continue
                 time_str = binding.get('time', {}).get('value', '')
                 raw_prec = binding.get('precision', {}).get('value')
@@ -684,19 +710,28 @@ class WikidataClient:
                 parsed = parse_wikidata_time_conservative(time_str, precision)
                 if parsed is None:
                     continue
-                earliest, norm_prec = parsed
+                earliest, _norm_prec = parsed
                 if earliest > today:
                     continue
-                stmt_uri = binding.get('stmt', {}).get('value', '')
-                source_id = stmt_uri.rsplit('/', 1)[-1] if stmt_uri else f'{qid}:P1317'
-                current = evidence.get(qid)
-                if current is None or (earliest, norm_prec) > (current['date'], current['precision']):
-                    evidence[qid] = {
-                        'date': earliest,
-                        'precision': norm_prec,
-                        'source': ALIVE_SOURCE_WIKIDATA_P1317,
-                        'source_id': source_id,
-                    }
+                seen_candidates.add(qid)
+                candidate_qids.append(qid)
+        if not candidate_qids:
+            return {}
+
+        claims_by_qid = self._fetch_claims_batch(candidate_qids)
+        evidence = {}
+        for qid in candidate_qids:
+            claims = claims_by_qid.get(qid)
+            if not isinstance(claims, dict):
+                continue
+            ev = extract_strongest_time_evidence(
+                claims.get('P1317', []),
+                source=ALIVE_SOURCE_WIKIDATA_P1317,
+                fallback_source_id=f'{qid}:P1317',
+                today=today,
+            )
+            if ev is not None:
+                evidence[qid] = ev
         return evidence
 
     def qids_with_sitelinks(self, wikidata_ids, wikis):

@@ -5,12 +5,16 @@ from datetime import date, timedelta
 from io import StringIO
 from unittest.mock import Mock, patch
 
+from django.contrib.admin.sites import AdminSite
 from django.contrib.auth import get_user_model
+from django.contrib.messages.storage.fallback import FallbackStorage
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
+from django.urls import reverse
 from django.utils import timezone
 
 from game import scoring
+from game.admin import DeathAdmin, WikidataPersonAdmin
 from game.management.commands.check_deaths import (
     polling_candidates,
     unsettled_closed_candidates,
@@ -232,6 +236,159 @@ class AliveWatermarkModelTest(TestCase):
         self.assertEqual(self.person.alive_watermark_source_id, 'oct')
         self.assertEqual(stale.alive_watermark_date, date(2026, 10, 15))
         self.assertEqual(stale.alive_watermark_source_id, 'oct')
+
+    def test_unrelated_full_save_from_stale_instance_preserves_db_watermark_and_provenance(self):
+        """Un save completo su istanza stale non sovrascrive un watermark avanzato su DB."""
+        today = date(2026, 12, 30)
+        league = _make_league(self.owner, 'lega-stale-save', date(2026, 1, 1), date(2026, 9, 13))
+        _add_to_league(self.owner, league, self.person)
+
+        # Case A: stale instance loaded when watermark was None
+        stale_null = WikipediaPerson.objects.get(pk=self.person.pk)
+        self.person.record_alive_evidence(
+            date(2026, 10, 15),
+            precision=11,
+            source=WikipediaPerson.ALIVE_SOURCE_WIKIDATA_P1317,
+            source_id='Q960001$oct',
+            today=today,
+        )
+        stale_null.name_it = 'Admin Edit 1'
+        stale_null.data_frozen = True
+        stale_null.save()
+        # Repeat unrelated save on the same stale instance
+        stale_null.occupation = 'Scrittore'
+        stale_null.save()
+
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.name_it, 'Admin Edit 1')
+        self.assertEqual(self.person.occupation, 'Scrittore')
+        self.assertTrue(self.person.data_frozen)
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(self.person.alive_watermark_precision, 11)
+        self.assertEqual(self.person.alive_watermark_source, WikipediaPerson.ALIVE_SOURCE_WIKIDATA_P1317)
+        self.assertEqual(self.person.alive_watermark_source_id, 'Q960001$oct')
+        self.assertTrue(self.person.is_settled_for_league(league, today=today))
+
+        # Case B: stale instance loaded when watermark was October, DB advances to November
+        stale_oct = WikipediaPerson.objects.get(pk=self.person.pk)
+        self.person.record_alive_evidence(
+            date(2026, 11, 20),
+            precision=11,
+            source=WikipediaPerson.ALIVE_SOURCE_WIKIDATA_P1317,
+            source_id='Q960001$nov',
+            today=today,
+        )
+        stale_oct.name_it = 'Admin Edit 2'
+        stale_oct.save()
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.name_it, 'Admin Edit 2')
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 11, 20))
+        self.assertEqual(self.person.alive_watermark_source_id, 'Q960001$nov')
+
+    def test_full_save_modifying_watermark_routes_through_monotonic_updater(self):
+        """Un save completo che modifica i campi watermark passa dall'updater monotono."""
+        today = date(2026, 12, 30)
+        stale = WikipediaPerson.objects.get(pk=self.person.pk)
+        self.person.record_alive_evidence(
+            date(2026, 10, 15), precision=11, source='wikidata_p1317', source_id='oct', today=today,
+        )
+
+        # Downgrading to September via full save() is rejected and syncs instance to October
+        stale.alive_watermark_date = date(2026, 9, 20)
+        stale.alive_watermark_precision = 11
+        stale.alive_watermark_source = 'manual'
+        stale.alive_watermark_source_id = 'sep'
+        stale.save()
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(self.person.alive_watermark_source_id, 'oct')
+        self.assertEqual(stale.alive_watermark_date, date(2026, 10, 15))
+
+        # Clearing to None via full save() is rejected and preserves DB watermark
+        stale.alive_watermark_date = None
+        stale.save()
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(stale.alive_watermark_date, date(2026, 10, 15))
+
+        # Advancing to strictly newer November via full save() succeeds atomically
+        stale.alive_watermark_date = date(2026, 11, 1)
+        stale.alive_watermark_precision = 11
+        stale.alive_watermark_source = 'manual'
+        stale.alive_watermark_source_id = 'nov'
+        stale.save()
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 11, 1))
+        self.assertEqual(self.person.alive_watermark_source_id, 'nov')
+
+    def test_deferred_watermark_full_save_does_not_overwrite_db_watermark(self):
+        """Un'istanza caricata con `only(...)` (watermark deferred) preserva il DB al save()."""
+        today = date(2026, 12, 30)
+        deferred = WikipediaPerson.objects.only('name_it').get(pk=self.person.pk)
+        self.person.record_alive_evidence(
+            date(2026, 10, 15), precision=11, source='wikidata_p1317', source_id='oct', today=today,
+        )
+        deferred.name_it = 'Deferred Save'
+        deferred.save()
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.name_it, 'Deferred Save')
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(self.person.alive_watermark_source_id, 'oct')
+
+    def test_django_admin_unrelated_edit_preserves_concurrently_advanced_watermark(self):
+        """Django Admin (WikidataPersonAdmin + DeathAdmin.confirm_deaths) preserva il watermark."""
+        for field in WikipediaPerson.ALIVE_WATERMARK_FIELDS:
+            self.assertIn(field, WikidataPersonAdmin.readonly_fields)
+
+        superuser = User.objects.create_superuser('wm-super', 'wm@example.com', 'x')
+        self.client.force_login(superuser)
+        change_url = reverse('admin:game_wikipediaperson_change', args=[self.person.pk])
+
+        # Load admin form while watermark is None, then advance DB watermark concurrently
+        resp_get = self.client.get(change_url)
+        self.assertEqual(resp_get.status_code, 200)
+        self.person.record_alive_evidence(
+            date(2026, 10, 15),
+            precision=11,
+            source=WikipediaPerson.ALIVE_SOURCE_WIKIDATA_P1317,
+            source_id='Q960001$admin-race',
+            today=date(2026, 12, 30),
+        )
+        resp_post = self.client.post(change_url, {
+            'wikidata_id': self.person.wikidata_id,
+            'name_it': 'Edited In Admin',
+            'name_en': '',
+            'description_it': '',
+            'image_url': '',
+            'occupation': '',
+            'nationality': '',
+            'summary_it': '',
+            'wikipedia_url_it': '',
+            'image_credit': '{}',
+            'data_frozen': 'on',
+        })
+        self.assertEqual(resp_post.status_code, 302)
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.name_it, 'Edited In Admin')
+        self.assertTrue(self.person.data_frozen)
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(self.person.alive_watermark_source_id, 'Q960001$admin-race')
+
+        # DeathAdmin.confirm_deaths also preserves concurrently advanced watermark
+        death = Death.objects.create(
+            person=self.person, death_date=date(2026, 11, 1), is_confirmed=False,
+        )
+        request = RequestFactory().post('/admin/')
+        request.user = superuser
+        request.session = 'session'
+        request._messages = FallbackStorage(request)
+        with patch('game.push.broadcast_death_notification'), \
+                patch('game.email.broadcast_death_email'):
+            DeathAdmin(Death, AdminSite()).confirm_deaths(request, Death.objects.filter(pk=death.pk))
+        self.person.refresh_from_db()
+        self.assertTrue(self.person.is_dead)
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(self.person.alive_watermark_source_id, 'Q960001$admin-race')
 
 
 class ClosedLeaguePrecisionTableTest(TestCase):

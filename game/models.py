@@ -13,6 +13,8 @@ from wikidata_api.client import (
     conservative_earliest_date,
 )
 
+_UNSET = object()
+
 
 class WikipediaPerson(models.Model):
     ALIVE_PRECISION_YEAR = TIME_PRECISION_YEAR
@@ -83,11 +85,76 @@ class WikipediaPerson(models.Model):
     def __str__(self):
         return f'{self.name_it} ({self.wikidata_id})'
 
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        instance._capture_watermark_snapshot()
+        return instance
+
+    def refresh_from_db(self, *args, **kwargs):
+        super().refresh_from_db(*args, **kwargs)
+        self._capture_watermark_snapshot()
+
+    def _watermark_state_from_dict(self):
+        return tuple(
+            self.__dict__.get(field, _UNSET)
+            for field in self.ALIVE_WATERMARK_FIELDS
+        )
+
+    def _capture_watermark_snapshot(self):
+        self._watermark_snapshot = self._watermark_state_from_dict()
+
+    def _sync_watermark_from_db(self):
+        if self.pk is None:
+            return
+        row = (
+            WikipediaPerson.objects.filter(pk=self.pk)
+            .values(*self.ALIVE_WATERMARK_FIELDS)
+            .first()
+        )
+        if row is not None:
+            for field in self.ALIVE_WATERMARK_FIELDS:
+                setattr(self, field, row[field])
+            self._capture_watermark_snapshot()
+
     def save(self, *args, **kwargs):
         update_fields = kwargs.get('update_fields')
         if update_fields is not None:
             update_fields = tuple(update_fields)
             kwargs['update_fields'] = update_fields
+
+        if (
+            update_fields is None
+            and self.pk is not None
+            and not self._state.adding
+            and not kwargs.get('force_insert')
+        ):
+            snapshot = getattr(self, '_watermark_snapshot', None)
+            watermark_changed = (
+                snapshot is None
+                or self._watermark_state_from_dict() != snapshot
+            )
+            deferred = self.get_deferred_fields()
+            non_watermark_fields = [
+                f.name for f in self._meta.concrete_fields
+                if not f.primary_key
+                and f.name not in self.ALIVE_WATERMARK_FIELDS
+                and f.attname not in deferred
+            ]
+            if non_watermark_fields:
+                super().save(*args, **{**kwargs, 'update_fields': non_watermark_fields})
+            if watermark_changed:
+                advanced = self.record_alive_evidence(
+                    self.alive_watermark_date,
+                    precision=self.alive_watermark_precision,
+                    source=self.alive_watermark_source,
+                    source_id=self.alive_watermark_source_id,
+                    save=True,
+                )
+                if not advanced:
+                    self._sync_watermark_from_db()
+            return
+
         touches_watermark = (
             update_fields is None
             or 'alive_watermark_date' in update_fields
@@ -112,6 +179,8 @@ class WikipediaPerson(models.Model):
                         ])
                     )
         super().save(*args, **kwargs)
+        if update_fields is None or any(f in update_fields for f in self.ALIVE_WATERMARK_FIELDS):
+            self._capture_watermark_snapshot()
 
     def effective_alive_watermark_date(self):
         """Estremo inferiore conservativo della prova di vita, oppure None."""
@@ -174,19 +243,13 @@ class WikipediaPerson(models.Model):
                 alive_watermark_source_id=src_id,
             )
             if not updated:
-                row = (
-                    WikipediaPerson.objects.filter(pk=self.pk)
-                    .values(*self.ALIVE_WATERMARK_FIELDS)
-                    .first()
-                )
-                if row is not None:
-                    for field in self.ALIVE_WATERMARK_FIELDS:
-                        setattr(self, field, row[field])
+                self._sync_watermark_from_db()
                 return False
             self.alive_watermark_date = new_date
             self.alive_watermark_precision = new_prec
             self.alive_watermark_source = src
             self.alive_watermark_source_id = src_id
+            self._capture_watermark_snapshot()
             return True
 
         if respect_frozen and self.data_frozen:

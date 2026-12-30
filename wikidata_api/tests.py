@@ -786,13 +786,14 @@ class ExtractAliveEvidenceClaimsTest(TestCase):
                 f'Expected P570 with {prop} qualifier to be rejected',
             )
 
-        with_before = self._time_claim('+2026-10-01T00:00:00Z', 11, before=1)
-        self.assertIsNone(
-            client_module.extract_alive_evidence_from_claims({'P1317': [with_before]}, today=self.TODAY),
-        )
-        self.assertIsNone(
-            client_module.extract_alive_evidence_from_claims({'P570': [with_before]}, today=self.TODAY),
-        )
+        for bad_before in (1, -1, True, '1'):
+            with_before = self._time_claim('+2026-10-01T00:00:00Z', 11, before=bad_before)
+            self.assertIsNone(
+                client_module.extract_alive_evidence_from_claims({'P1317': [with_before]}, today=self.TODAY),
+            )
+            self.assertIsNone(
+                client_module.extract_alive_evidence_from_claims({'P570': [with_before]}, today=self.TODAY),
+            )
 
         # An uncertain P1317 must not shadow another certain P1317
         mixed_p1317 = {
@@ -928,7 +929,23 @@ class ExtractAliveEvidenceClaimsTest(TestCase):
 
 
 class CheckAliveEvidenceBatchTest(TestCase):
-    """Batch SPARQL `check_alive_evidence_batch` per P1317 con precisione."""
+    """Batch SPARQL `check_alive_evidence_batch` per P1317 con verifica JSON via wbgetentities."""
+
+    def _p1317_claim(self, time_str, precision, *, claim_id='Q1$c1', before=0, rank='normal', qualifiers=None):
+        claim = {
+            'id': claim_id,
+            'rank': rank,
+            'mainsnak': {
+                'snaktype': 'value',
+                'datavalue': {
+                    'type': 'time',
+                    'value': {'time': time_str, 'precision': precision, 'before': before},
+                },
+            },
+        }
+        if qualifiers is not None:
+            claim['qualifiers'] = qualifiers
+        return claim
 
     def test_sparql_query_excludes_uncertain_qualifiers_and_formats_cleanly(self):
         rendered = sparql_templates.ALIVE_EVIDENCE_CHECK_QUERY.format(values='wd:Q1 wd:Q2')
@@ -939,43 +956,140 @@ class CheckAliveEvidenceBatchTest(TestCase):
         client = WikidataClient()
         chunk_size = client.DEATH_CHECK_CHUNK_SIZE
         qids = [f'Q{i}' for i in range(1, chunk_size + 5)]
+        second_qid = f'Q{chunk_size + 1}'
         resp1 = {'results': {'bindings': [
             {
                 'item': {'value': 'http://www.wikidata.org/entity/Q1'},
                 'stmt': {'value': 'http://www.wikidata.org/entity/statement/Q1-old'},
                 'time': {'value': '2026-09-15T00:00:00Z'},
-                'precision': {'value': '10'},  # clamps to 2026-09-01
+                'precision': {'value': '10'},
             },
             {
                 'item': {'value': 'http://www.wikidata.org/entity/Q1'},
                 'stmt': {'value': 'http://www.wikidata.org/entity/statement/Q1-new'},
                 'time': {'value': '2026-10-05T00:00:00Z'},
-                'precision': {'value': '10'},  # clamps to 2026-10-01
+                'precision': {'value': '10'},
             },
         ]}}
         resp2 = {'results': {'bindings': [
             {
-                'item': {'value': f'http://www.wikidata.org/entity/Q{chunk_size + 1}'},
-                'stmt': {'value': f'http://www.wikidata.org/entity/statement/Q{chunk_size + 1}-y'},
+                'item': {'value': f'http://www.wikidata.org/entity/{second_qid}'},
+                'stmt': {'value': f'http://www.wikidata.org/entity/statement/{second_qid}-y'},
                 'time': {'value': '2026-06-01T00:00:00Z'},
-                'precision': {'value': '9'},   # clamps to 2026-01-01
+                'precision': {'value': '9'},
             },
         ]}}
-        with patch.object(client, '_sparql', side_effect=[resp1, resp2]) as mock_sparql:
+        wb_payload = {'entities': {
+            'Q1': {'claims': {'P1317': [
+                self._p1317_claim('+2026-09-15T00:00:00Z', 10, claim_id='Q1-old'),
+                self._p1317_claim('+2026-10-05T00:00:00Z', 10, claim_id='Q1-new'),
+            ]}},
+            second_qid: {'claims': {'P1317': [
+                self._p1317_claim('+2026-06-01T00:00:00Z', 9, claim_id=f'{second_qid}-y'),
+            ]}},
+        }}
+        with patch.object(client, '_sparql', side_effect=[resp1, resp2]) as mock_sparql, \
+                patch.object(client, '_get', return_value=wb_payload) as mock_get:
             result = client.check_alive_evidence_batch(qids, today=date(2026, 12, 30))
         self.assertEqual(mock_sparql.call_count, 2)
+        mock_get.assert_called_once()
+        # Only the 2 SPARQL candidates are verified via wbgetentities, not all 204 QIDs
+        self.assertEqual(mock_get.call_args.args[1]['ids'], f'Q1|{second_qid}')
         self.assertEqual(result['Q1'], {
             'date': date(2026, 10, 1),
             'precision': 10,
             'source': client_module.ALIVE_SOURCE_WIKIDATA_P1317,
             'source_id': 'Q1-new',
         })
-        self.assertEqual(result[f'Q{chunk_size + 1}'], {
+        self.assertEqual(result[second_qid], {
             'date': date(2026, 1, 1),
             'precision': 9,
             'source': client_module.ALIVE_SOURCE_WIKIDATA_P1317,
-            'source_id': f'Q{chunk_size + 1}-y',
+            'source_id': f'{second_qid}-y',
         })
+
+    def test_batch_rejects_p1317_with_before_tolerance_via_json_verification(self):
+        client = WikidataClient()
+        sparql_resp = {'results': {'bindings': [
+            {
+                'item': {'value': 'http://www.wikidata.org/entity/Q1'},
+                'stmt': {'value': 'http://www.wikidata.org/entity/statement/Q1-tol'},
+                'time': {'value': '2026-09-14T00:00:00Z'},
+                'precision': {'value': '11'},
+            },
+            {
+                'item': {'value': 'http://www.wikidata.org/entity/Q2'},
+                'stmt': {'value': 'http://www.wikidata.org/entity/statement/Q2-tol'},
+                'time': {'value': '2026-09-14T00:00:00Z'},
+                'precision': {'value': '11'},
+            },
+        ]}}
+        wb_payload = {'entities': {
+            'Q1': {'claims': {'P1317': [
+                self._p1317_claim('+2026-09-14T00:00:00Z', 11, claim_id='Q1-tol', before=1),
+            ]}},
+            'Q2': {'claims': {'P1317': [
+                self._p1317_claim('+2026-09-14T00:00:00Z', 11, claim_id='Q2-tol', before=1),
+                self._p1317_claim('+2026-09-10T00:00:00Z', 11, claim_id='Q2-clean', before=0),
+            ]}},
+        }}
+        with patch.object(client, '_sparql', return_value=sparql_resp), \
+                patch.object(client, '_get', return_value=wb_payload):
+            result = client.check_alive_evidence_batch(['Q1', 'Q2'], today=date(2026, 10, 1))
+        self.assertNotIn('Q1', result)
+        self.assertEqual(result['Q2'], {
+            'date': date(2026, 9, 10),
+            'precision': 11,
+            'source': client_module.ALIVE_SOURCE_WIKIDATA_P1317,
+            'source_id': 'Q2-clean',
+        })
+
+    def test_batch_skips_wbgetentities_when_sparql_finds_no_valid_candidates(self):
+        client = WikidataClient()
+        only_future = {'results': {'bindings': [
+            {
+                'item': {'value': 'http://www.wikidata.org/entity/Q1'},
+                'stmt': {'value': 'http://www.wikidata.org/entity/statement/Q1-f'},
+                'time': {'value': '2027-01-01T00:00:00Z'},
+                'precision': {'value': '9'},
+            },
+        ]}}
+        with patch.object(client, '_sparql', return_value=only_future), \
+                patch.object(client, '_get', side_effect=AssertionError('wbgetentities must not be called')):
+            self.assertEqual(
+                client.check_alive_evidence_batch(['Q1'], today=date(2026, 10, 1)),
+                {},
+            )
+
+    def test_batch_chunks_wbgetentities_requests_at_50(self):
+        client = WikidataClient()
+        qids = [f'Q{i}' for i in range(1, 56)]
+        sparql_resp = {'results': {'bindings': [
+            {
+                'item': {'value': f'http://www.wikidata.org/entity/{qid}'},
+                'stmt': {'value': f'http://www.wikidata.org/entity/statement/{qid}-s'},
+                'time': {'value': '2026-09-20T00:00:00Z'},
+                'precision': {'value': '11'},
+            }
+            for qid in qids
+        ]}}
+
+        def fake_get(url, params=None, timeout=None):
+            batch_ids = params['ids'].split('|')
+            return {'entities': {
+                qid: {'claims': {'P1317': [
+                    self._p1317_claim('+2026-09-20T00:00:00Z', 11, claim_id=f'{qid}-s'),
+                ]}}
+                for qid in batch_ids
+            }}
+
+        with patch.object(client, '_sparql', return_value=sparql_resp), \
+                patch.object(client, '_get', side_effect=fake_get) as mock_get:
+            result = client.check_alive_evidence_batch(qids, today=date(2026, 10, 1))
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertEqual(len(mock_get.call_args_list[0].args[1]['ids'].split('|')), 50)
+        self.assertEqual(len(mock_get.call_args_list[1].args[1]['ids'].split('|')), 5)
+        self.assertEqual(len(result), 55)
 
     def test_future_bindings_are_ignored_without_shadowing_valid_bindings(self):
         client = WikidataClient()
@@ -999,14 +1113,24 @@ class CheckAliveEvidenceBatchTest(TestCase):
                 'precision': {'value': '11'},
             },
         ]}}
-        with patch.object(client, '_sparql', return_value=resp):
+        wb_payload = {'entities': {
+            'Q1': {'claims': {'P1317': [
+                self._p1317_claim('+2026-09-20T00:00:00Z', 11, claim_id='Q1-past'),
+                self._p1317_claim('+2027-01-01T00:00:00Z', 9, claim_id='Q1-future'),
+            ]}},
+        }}
+        with patch.object(client, '_sparql', return_value=resp), \
+                patch.object(client, '_get', return_value=wb_payload) as mock_get:
             result = client.check_alive_evidence_batch(['Q1', 'Q2'], today=date(2026, 10, 1))
+        mock_get.assert_called_once()
+        self.assertEqual(mock_get.call_args.args[1]['ids'], 'Q1')
         self.assertEqual(list(result.keys()), ['Q1'])
         self.assertEqual(result['Q1']['date'], date(2026, 9, 20))
         self.assertEqual(result['Q1']['source_id'], 'Q1-past')
 
     def test_empty_or_invalid_qids_make_no_network_call(self):
         client = WikidataClient()
-        with patch.object(client, '_sparql', side_effect=AssertionError('should not call')):
+        with patch.object(client, '_sparql', side_effect=AssertionError('should not call')), \
+                patch.object(client, '_get', side_effect=AssertionError('should not call')):
             self.assertEqual(client.check_alive_evidence_batch([]), {})
             self.assertEqual(client.check_alive_evidence_batch(['invalid', '../Q1']), {})
