@@ -4,9 +4,29 @@ from datetime import datetime, time, timedelta
 from django.db import models
 from django.contrib.auth.models import User
 from django.utils import timezone
+from wikidata_api.client import (
+    ALIVE_SOURCE_WIKIDATA_P1317,
+    ALIVE_SOURCE_WIKIDATA_P570,
+    TIME_PRECISION_DAY,
+    TIME_PRECISION_MONTH,
+    TIME_PRECISION_YEAR,
+    conservative_earliest_date,
+)
 
 
 class WikipediaPerson(models.Model):
+    ALIVE_PRECISION_YEAR = TIME_PRECISION_YEAR
+    ALIVE_PRECISION_MONTH = TIME_PRECISION_MONTH
+    ALIVE_PRECISION_DAY = TIME_PRECISION_DAY
+    ALIVE_PRECISION_CHOICES = [
+        (ALIVE_PRECISION_DAY, 'Giorno'),
+        (ALIVE_PRECISION_MONTH, 'Mese'),
+        (ALIVE_PRECISION_YEAR, 'Anno'),
+    ]
+    ALIVE_SOURCE_WIKIDATA_P1317 = ALIVE_SOURCE_WIKIDATA_P1317
+    ALIVE_SOURCE_WIKIDATA_P570 = ALIVE_SOURCE_WIKIDATA_P570
+    ALIVE_SOURCE_MANUAL = 'manual'
+
     wikidata_id = models.CharField(max_length=20, unique=True)
     name_it = models.CharField(max_length=300)
     name_en = models.CharField(max_length=300, blank=True)
@@ -32,6 +52,22 @@ class WikipediaPerson(models.Model):
         default=False,
         help_text="Se True, escluso dai controlli automatici (solo refresh manuale).",
     )
+    alive_watermark_date = models.DateField(
+        null=True, blank=True,
+        help_text='Data conservativa (estremo inferiore) più recente in cui la persona risulta in vita.',
+    )
+    alive_watermark_precision = models.PositiveSmallIntegerField(
+        null=True, blank=True, choices=ALIVE_PRECISION_CHOICES,
+        help_text='Precisione temporale Wikidata della prova di vita (9=anno, 10=mese, 11=giorno).',
+    )
+    alive_watermark_source = models.CharField(
+        max_length=40, blank=True, default='',
+        help_text='Origine della prova di vita (es. wikidata_p1317, wikidata_p570, manual).',
+    )
+    alive_watermark_source_id = models.CharField(
+        max_length=120, blank=True, default='',
+        help_text='Identificativo della sorgente/statement di prova di vita.',
+    )
 
     class Meta:
         verbose_name = 'Persona Wikipedia'
@@ -40,6 +76,76 @@ class WikipediaPerson(models.Model):
 
     def __str__(self):
         return f'{self.name_it} ({self.wikidata_id})'
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        touches_watermark = (
+            update_fields is None
+            or 'alive_watermark_date' in update_fields
+            or 'alive_watermark_precision' in update_fields
+        )
+        if (
+            touches_watermark
+            and self.alive_watermark_date is not None
+            and self.alive_watermark_precision is not None
+        ):
+            normalized = conservative_earliest_date(
+                self.alive_watermark_date, self.alive_watermark_precision,
+            )
+            if normalized is not None:
+                self.alive_watermark_date, self.alive_watermark_precision = normalized
+        super().save(*args, **kwargs)
+
+    def effective_alive_watermark_date(self):
+        """Estremo inferiore conservativo della prova di vita, oppure None."""
+        normalized = conservative_earliest_date(
+            self.alive_watermark_date, self.alive_watermark_precision,
+        )
+        return normalized[0] if normalized is not None else None
+
+    def is_settled_for_league(self, league, today=None):
+        """True se una lega conclusa è risolta da una prova di vita successiva a `end_date`."""
+        today = today or timezone.now().date()
+        if today <= league.end_date:
+            return False
+        watermark = self.effective_alive_watermark_date()
+        return watermark is not None and watermark > league.end_date
+
+    def record_alive_evidence(
+        self,
+        evidence_date,
+        *,
+        precision=ALIVE_PRECISION_DAY,
+        source='',
+        source_id='',
+        save=True,
+    ):
+        """Avanza in modo monotono il watermark di prova di vita.
+
+        Ritorna True se il watermark è avanzato, False se l'evidenza non è
+        utilizzabile o non è più forte di quella già salvata.
+        """
+        normalized = conservative_earliest_date(evidence_date, precision)
+        if normalized is None:
+            return False
+        new_date, new_prec = normalized
+        current = conservative_earliest_date(
+            self.alive_watermark_date, self.alive_watermark_precision,
+        )
+        if current is not None and (new_date, new_prec) <= current:
+            return False
+        self.alive_watermark_date = new_date
+        self.alive_watermark_precision = new_prec
+        self.alive_watermark_source = (source or '')[:40]
+        self.alive_watermark_source_id = (source_id or '')[:120]
+        if save:
+            self.save(update_fields=[
+                'alive_watermark_date',
+                'alive_watermark_precision',
+                'alive_watermark_source',
+                'alive_watermark_source_id',
+            ])
+        return True
 
     def get_age_at_death(self):
         if not self.is_dead:

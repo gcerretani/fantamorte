@@ -4,8 +4,9 @@ from datetime import date as date_cls
 
 from django.utils import timezone
 
-from .models import BonusType, Death, DeathBonus
+from .models import BonusType, Death, DeathBonus, WikipediaPerson
 from .scoring import invalidate_person_bonus_caches
+from wikidata_api.client import extract_alive_evidence_from_claims
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,48 @@ def sync_person_from_entity(person, entity, *, client, autoconfirm=True, force=F
     person.is_dead = bool(person.death_date or person.death_year)
     person.claims_cache = entity.get('claims_cache', {})
     person.last_checked = timezone.now()
+
+    # Prova di vita monotona: accetta solo evidenze positive affidabili
+    # (`P1317` floruit o `P570` data di morte con precisione conservativa).
+    # L'assenza di `P570` non è mai prova di vita.
+    explicit_evidence = entity.get('alive_evidence')
+    if isinstance(explicit_evidence, dict) and explicit_evidence.get('date') is not None:
+        person.record_alive_evidence(
+            explicit_evidence['date'],
+            precision=explicit_evidence.get('precision'),
+            source=explicit_evidence.get('source', ''),
+            source_id=explicit_evidence.get('source_id', ''),
+            save=False,
+        )
+    claims_evidence = extract_alive_evidence_from_claims(
+        person.claims_cache, wikidata_id=person.wikidata_id,
+    )
+    if claims_evidence is not None:
+        person.record_alive_evidence(
+            claims_evidence['date'],
+            precision=claims_evidence['precision'],
+            source=claims_evidence['source'],
+            source_id=claims_evidence['source_id'],
+            save=False,
+        )
+    if person.is_dead:
+        if person.death_date is not None:
+            person.record_alive_evidence(
+                person.death_date,
+                precision=WikipediaPerson.ALIVE_PRECISION_DAY,
+                source=WikipediaPerson.ALIVE_SOURCE_WIKIDATA_P570,
+                source_id=f'{person.wikidata_id}:P570',
+                save=False,
+            )
+        elif person.death_year is not None:
+            person.record_alive_evidence(
+                date_cls(person.death_year, 1, 1),
+                precision=WikipediaPerson.ALIVE_PRECISION_YEAR,
+                source=WikipediaPerson.ALIVE_SOURCE_WIKIDATA_P570,
+                source_id=f'{person.wikidata_id}:P570',
+                save=False,
+            )
+
     person.save()
     invalidate_person_bonus_caches(person)
 

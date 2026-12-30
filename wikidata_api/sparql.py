@@ -18,6 +18,24 @@ SELECT DISTINCT ?item WHERE {{
 }}
 """
 
+# «Di questi, chi ha una prova di vita esplicita (P1317 floruit) con
+# precisione almeno annuale?». Usata da `check_deaths` per far convergere
+# il polling delle leghe concluse: `wikibase:BestRank` esclude i claim
+# deprecati e preferisce i preferred, mentre `psv:P1317` conserva la
+# precisione originale (`wikibase:timePrecision`) per il confronto
+# conservativo (mai dedurre la vita dall'assenza di P570).
+ALIVE_EVIDENCE_CHECK_QUERY = """
+SELECT ?item ?stmt ?time ?precision WHERE {{
+  VALUES ?item {{ {values} }}
+  ?item p:P1317 ?stmt .
+  ?stmt a wikibase:BestRank ;
+        psv:P1317 ?valueNode .
+  ?valueNode wikibase:timeValue ?time ;
+             wikibase:timePrecision ?precision .
+  FILTER(?precision >= 9)
+}}
+"""
+
 # Match gerarchico: il valore del claim può essere uno dei target stessi (path
 # a lunghezza zero) oppure una loro istanza/sottoclasse/parte, in qualunque
 # combinazione. Es. Einstein ha P166=Q38104 (Nobel per la fisica), che è
