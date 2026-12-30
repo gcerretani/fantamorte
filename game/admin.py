@@ -68,7 +68,11 @@ class WikidataPersonAdmin(admin.ModelAdmin):
     list_display = ('name_it', 'wikidata_id', 'birth_date', 'death_date', 'is_dead', 'data_frozen', 'occupation', 'last_checked')
     list_filter = ('is_dead', 'data_frozen')
     search_fields = ('name_it', 'wikidata_id')
-    readonly_fields = ('last_checked', 'summary_fetched_at', 'claims_cache')
+    readonly_fields = (
+        'last_checked', 'summary_fetched_at', 'claims_cache',
+        'alive_watermark_date', 'alive_watermark_precision',
+        'alive_watermark_source', 'alive_watermark_source_id',
+    )
     actions = ['refresh_from_wikidata']
 
     @admin.action(description='Aggiorna da Wikidata (forza anche dati congelati)')
@@ -153,7 +157,7 @@ class DeathAdmin(admin.ModelAdmin):
             death.confirmed_by = request.user
             death.save()
             death.person.is_dead = True
-            death.person.save()
+            death.person.save(update_fields=['is_dead'])
             count += 1
         self.message_user(request, f'{count} decessi confermati.')
 

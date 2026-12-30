@@ -2,10 +2,12 @@
 import logging
 from datetime import date as date_cls
 
+from django.db import transaction
 from django.utils import timezone
 
-from .models import BonusType, Death, DeathBonus
+from .models import BonusType, Death, DeathBonus, WikipediaPerson
 from .scoring import invalidate_person_bonus_caches
+from wikidata_api.client import extract_alive_evidence_from_claims
 
 logger = logging.getLogger(__name__)
 
@@ -75,25 +77,92 @@ def reconcile_automatic_bonuses(death, person, client):
     )
 
 
-def sync_person_from_entity(person, entity, *, client, autoconfirm=True, force=False):
+def _apply_entity_fields(person, entity):
+    updated_fields = []
+    for field in ENTITY_FIELDS:
+        new_value = entity.get(field)
+        if new_value is None:
+            continue
+        setattr(person, field, new_value)
+        updated_fields.append(field)
+    person.is_dead = bool(person.death_date or person.death_year)
+    person.claims_cache = entity.get('claims_cache', {})
+    person.last_checked = timezone.now()
+    updated_fields.extend(['is_dead', 'claims_cache', 'last_checked'])
+    return updated_fields
+
+
+def _extract_sync_alive_evidence(person, entity, *, today):
+    """Ritorna le prove di vita validate da applicare durante la sync.
+
+    Usa solo evidenze esplicite già validate (`alive_evidence`) e i claim
+    grezzi in `claims_cache` (mai i campi derivati `death_date`/`death_year`
+    prodotti da `_parse_date_claim`). L'assenza di `P570` non è mai prova di vita.
+    """
+    candidates = []
+    explicit_evidence = entity.get('alive_evidence')
+    if isinstance(explicit_evidence, dict) and explicit_evidence.get('date') is not None:
+        candidates.append(explicit_evidence)
+    claims_evidence = extract_alive_evidence_from_claims(
+        person.claims_cache, wikidata_id=person.wikidata_id, today=today,
+    )
+    if claims_evidence is not None:
+        candidates.append(claims_evidence)
+    return candidates
+
+
+def sync_person_from_entity(
+    person, entity, *, client, autoconfirm=True, force=False, today=None,
+):
     """Apply one successfully fetched Wikidata entity and derived state.
 
     ``data_frozen`` is enforced here, at the single write boundary, instead of
     relying on every caller to remember a guard.  ``force=True`` is the
     explicit maintenance override used by ``check_deaths --force``.
     """
-    if person.pk and person.data_frozen and not force:
-        return getattr(person, 'death', None), False
+    today = today or timezone.localdate()
+    if person.pk is not None:
+        if not force and person.data_frozen:
+            return getattr(person, 'death', None), False
+        with transaction.atomic():
+            locked_row = (
+                WikipediaPerson.objects.select_for_update()
+                .filter(pk=person.pk)
+                .values('data_frozen', *WikipediaPerson.ALIVE_WATERMARK_FIELDS)
+                .first()
+            )
+            if locked_row is not None:
+                if not force and locked_row['data_frozen']:
+                    person.data_frozen = True
+                    return getattr(person, 'death', None), False
+                for wm_field in WikipediaPerson.ALIVE_WATERMARK_FIELDS:
+                    setattr(person, wm_field, locked_row[wm_field])
+                person._update_watermark_snapshot()
 
-    for field in ENTITY_FIELDS:
-        new_value = entity.get(field)
-        if new_value is None:
-            continue
-        setattr(person, field, new_value)
-    person.is_dead = bool(person.death_date or person.death_year)
-    person.claims_cache = entity.get('claims_cache', {})
-    person.last_checked = timezone.now()
-    person.save()
+            sync_update_fields = _apply_entity_fields(person, entity)
+            person.save(update_fields=sync_update_fields)
+            for ev in _extract_sync_alive_evidence(person, entity, today=today):
+                person.record_alive_evidence(
+                    ev['date'],
+                    precision=ev.get('precision'),
+                    source=ev.get('source', ''),
+                    source_id=ev.get('source_id', ''),
+                    save=True,
+                    respect_frozen=not force,
+                    today=today,
+                )
+    else:
+        _apply_entity_fields(person, entity)
+        for ev in _extract_sync_alive_evidence(person, entity, today=today):
+            person.record_alive_evidence(
+                ev['date'],
+                precision=ev.get('precision'),
+                source=ev.get('source', ''),
+                source_id=ev.get('source_id', ''),
+                save=False,
+                today=today,
+            )
+        person.save()
     invalidate_person_bonus_caches(person)
 
     if not person.is_dead:

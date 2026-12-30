@@ -3,9 +3,10 @@ import re
 import threading
 import time
 import requests
-from datetime import date
+from datetime import date, datetime
 from django.conf import settings
 from django.core.cache import cache
+from django.utils import timezone
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from . import sparql as sparql_templates
@@ -89,6 +90,229 @@ def _year_of(xsd_datetime):
         return None
     year = int(match.group(1))
     return year if year > 0 else None
+
+
+TIME_PRECISION_YEAR = 9
+TIME_PRECISION_MONTH = 10
+TIME_PRECISION_DAY = 11
+
+ALIVE_SOURCE_WIKIDATA_P1317 = 'wikidata_p1317'
+ALIVE_SOURCE_WIKIDATA_P570 = 'wikidata_p570'
+
+_WIKIDATA_TIME_RE = re.compile(r'^\+?(\d{1,4})-(\d{2})-(\d{2})(?:T|$)')
+
+
+def conservative_earliest_date(raw_date, precision):
+    """Normalizza `(raw_date, precision)` nell'estremo inferiore conservativo.
+
+    Ritorna `(earliest_date, normalized_precision)` oppure `None` se l'input
+    non è rappresentabile in modo conservativo (es. precisione < anno).
+    """
+    if isinstance(raw_date, datetime):
+        raw_date = raw_date.date()
+    if not isinstance(raw_date, date):
+        return None
+    if isinstance(precision, bool) or not isinstance(precision, int):
+        return None
+    if precision < TIME_PRECISION_YEAR:
+        return None
+    norm_precision = min(precision, TIME_PRECISION_DAY)
+    if norm_precision == TIME_PRECISION_DAY:
+        return raw_date, TIME_PRECISION_DAY
+    if norm_precision == TIME_PRECISION_MONTH:
+        return date(raw_date.year, raw_date.month, 1), TIME_PRECISION_MONTH
+    return date(raw_date.year, 1, 1), TIME_PRECISION_YEAR
+
+
+def parse_wikidata_time_conservative(time_str, precision):
+    """Interpreta un timestamp Wikidata `(time_str, precision)` in modo conservativo.
+
+    Restituisce la prima data di calendario compatibile con la precisione
+    dichiarata (`YYYY-01-01` per anno, `YYYY-MM-01` per mese, data esatta per
+    giorno), ignorando eventuali componenti nominali più fini della precisione.
+    """
+    if isinstance(precision, bool) or not isinstance(precision, int):
+        return None
+    if precision < TIME_PRECISION_YEAR:
+        return None
+    if not isinstance(time_str, str) or not time_str:
+        return None
+    match = _WIKIDATA_TIME_RE.match(time_str)
+    if not match:
+        return None
+    year = int(match.group(1))
+    month = int(match.group(2))
+    day = int(match.group(3))
+    if year < 1:
+        return None
+    norm_precision = min(precision, TIME_PRECISION_DAY)
+    if norm_precision == TIME_PRECISION_DAY:
+        if month < 1 or day < 1:
+            return None
+        try:
+            return date(year, month, day), TIME_PRECISION_DAY
+        except ValueError:
+            return None
+    if norm_precision == TIME_PRECISION_MONTH:
+        if not (1 <= month <= 12):
+            return None
+        return date(year, month, 1), TIME_PRECISION_MONTH
+    return date(year, 1, 1), TIME_PRECISION_YEAR
+
+
+def select_truthy_claims(claim_list):
+    """Seleziona i claim truthy di Wikidata (esclude deprecated, preferisce preferred)."""
+    if not claim_list:
+        return []
+    non_deprecated = [
+        c for c in claim_list
+        if isinstance(c, dict) and c.get('rank') != 'deprecated'
+    ]
+    preferred = [c for c in non_deprecated if c.get('rank') == 'preferred']
+    return preferred or non_deprecated
+
+
+UNCERTAIN_TIME_QUALIFIERS = frozenset({
+    'P1480',  # sourcing circumstances (circa, presumably, possibly, disputed, ...)
+    'P5102',  # nature of statement (presumably, possibly, allegedly, ...)
+    'P1319',  # earliest date (true date may be earlier than nominal value)
+    'P1326',  # latest date (true date is at latest / before nominal value)
+})
+
+
+def _has_uncertain_time_qualifiers(claim):
+    qualifiers = claim.get('qualifiers')
+    if not isinstance(qualifiers, dict):
+        return False
+    return any(qualifiers.get(prop) for prop in UNCERTAIN_TIME_QUALIFIERS)
+
+
+def _parse_time_claim_conservative(claim):
+    """Estrae `(earliest_date, normalized_precision)` da un singolo claim temporale.
+
+    Ritorna `None` se il claim non è un valore temporale conservativo affidabile
+    (es. qualificatori di incertezza come P1480 circa/presumably, tolleranza
+    `before > 0`, precisione < anno, data non valida).
+    """
+    if _has_uncertain_time_qualifiers(claim):
+        return None
+    snak = claim.get('mainsnak', {})
+    if not isinstance(snak, dict) or snak.get('snaktype') != 'value':
+        return None
+    dv = snak.get('datavalue', {})
+    if not isinstance(dv, dict):
+        return None
+    dv_type = dv.get('type')
+    if dv_type is not None and dv_type != 'time':
+        return None
+    val = dv.get('value', {})
+    if not isinstance(val, dict):
+        return None
+    before = val.get('before', 0)
+    if before is not None and (isinstance(before, bool) or before != 0):
+        return None
+    return parse_wikidata_time_conservative(val.get('time', ''), val.get('precision'))
+
+
+def extract_strongest_time_evidence(
+    claim_list, *, source, fallback_source_id='', today=None,
+):
+    """Estrae la prova temporale conservativa più forte da una lista di claim."""
+    today = today or timezone.localdate()
+    best = None
+    best_key = None
+    for claim in select_truthy_claims(claim_list):
+        parsed = _parse_time_claim_conservative(claim)
+        if parsed is None:
+            continue
+        earliest, norm_prec = parsed
+        if earliest > today:
+            continue
+        key = (earliest, norm_prec)
+        if best_key is None or key > best_key:
+            best_key = key
+            best = {
+                'date': earliest,
+                'precision': norm_prec,
+                'source': source,
+                'source_id': claim.get('id') or fallback_source_id,
+            }
+    return best
+
+
+def extract_conservative_death_evidence(
+    claim_list, *, source=ALIVE_SOURCE_WIKIDATA_P570, fallback_source_id='', today=None,
+):
+    """Estrae l'estremo inferiore conservativo dai claim truthy di morte (`P570`).
+
+    A differenza di `P1317` (eventi di vita multipli, dove vale il massimo),
+    più claim `P570` allo stesso rank migliore rappresentano date di morte in
+    conflitto: una persona muore una sola volta, quindi è conservativo solo
+    l'estremo inferiore **minimo** tra tutti i claim truthy. Se un qualsiasi
+    claim truthy (escluso `novalue`) è incerto, di precisione < anno, senza
+    data (`somevalue`) o nel futuro, non si può garantire un estremo inferiore
+    affidabile e si ritorna `None`.
+    """
+    today = today or timezone.localdate()
+    earliest_ev = None
+    earliest_key = None
+    for claim in select_truthy_claims(claim_list):
+        snak = claim.get('mainsnak', {})
+        if isinstance(snak, dict) and snak.get('snaktype') == 'novalue':
+            continue
+        parsed = _parse_time_claim_conservative(claim)
+        if parsed is None:
+            return None
+        earliest, norm_prec = parsed
+        if earliest > today:
+            return None
+        key = (earliest, norm_prec)
+        if earliest_key is None or key < earliest_key:
+            earliest_key = key
+            earliest_ev = {
+                'date': earliest,
+                'precision': norm_prec,
+                'source': source,
+                'source_id': claim.get('id') or fallback_source_id,
+            }
+    return earliest_ev
+
+
+def _has_truthy_death_claim(claims):
+    """True se esistono claim truthy `P570` (escluso `novalue`) che indicano un possibile decesso."""
+    for claim in select_truthy_claims(claims.get('P570', [])):
+        snak = claim.get('mainsnak', {})
+        if isinstance(snak, dict) and snak.get('snaktype') == 'novalue':
+            continue
+        return True
+    return False
+
+
+def extract_alive_evidence_from_claims(claims, wikidata_id='', *, today=None):
+    """Estrae la prova di vita più forte dai claim Wikidata (`P1317` e `P570`).
+
+    Se esistono claim truthy `P570` (escluso `novalue`), usa esclusivamente il
+    limite inferiore conservativo di `P570` così che un `P1317` in conflitto non
+    possa mai superare una possibile data di morte (né aggirare un `P570`
+    incerto o senza data). L'assenza di `P570` non produce mai prova di vita.
+    """
+    if not isinstance(claims, dict):
+        return None
+    today = today or timezone.localdate()
+    prefix = f'{wikidata_id}:' if wikidata_id else ''
+    if _has_truthy_death_claim(claims):
+        return extract_conservative_death_evidence(
+            claims.get('P570', []),
+            source=ALIVE_SOURCE_WIKIDATA_P570,
+            fallback_source_id=f'{prefix}P570',
+            today=today,
+        )
+    return extract_strongest_time_evidence(
+        claims.get('P1317', []),
+        source=ALIVE_SOURCE_WIKIDATA_P1317,
+        fallback_source_id=f'{prefix}P1317',
+        today=today,
+    )
 
 
 class WikidataClient:
@@ -267,6 +491,7 @@ class WikidataClient:
             'occupation': occupation,
             'nationality': nationality,
             'claims_cache': {k: v for k, v in claims.items()},
+            'alive_evidence': extract_alive_evidence_from_claims(claims, wikidata_id=wikidata_id),
         }
 
     def get_summary(self, wiki_title):
@@ -419,6 +644,26 @@ class WikidataClient:
     # con --force (niente rotazione a fette) il pool può superare facilmente
     # questa soglia su un'istanza con molte leghe storiche.
     DEATH_CHECK_CHUNK_SIZE = 200
+    WBGETENTITIES_BATCH = 50
+
+    def _fetch_claims_batch(self, qids):
+        """Recupera i claim completi (inclusi `before` e qualificatori) via wbgetentities."""
+        claims_by_qid = {}
+        unique_qids = list(dict.fromkeys(qids))
+        for i in range(0, len(unique_qids), self.WBGETENTITIES_BATCH):
+            chunk = unique_qids[i:i + self.WBGETENTITIES_BATCH]
+            data = self._get('https://www.wikidata.org/w/api.php', {
+                'action': 'wbgetentities',
+                'ids': '|'.join(chunk),
+                'props': 'claims',
+                'format': 'json',
+            })
+            entities = data.get('entities', {})
+            for qid in chunk:
+                entity = entities.get(qid, {})
+                if isinstance(entity, dict):
+                    claims_by_qid[qid] = entity.get('claims', {})
+        return claims_by_qid
 
     def check_deaths_batch(self, wikidata_ids):
         """QID, tra quelli passati, che su Wikidata hanno una data di morte."""
@@ -436,6 +681,63 @@ class WikidataClient:
                 if qid:
                     dead.append(qid)
         return dead
+
+    def check_alive_evidence_batch(self, wikidata_ids, *, today=None):
+        """QID con prova di vita `P1317` (floruit) e relativa precisione conservativa.
+
+        Usa WDQS come pre-filtro veloce e valida poi i claim JSON originali via
+        `wbgetentities` (`props=claims`) con lo stesso parser conservativo usato
+        da `get_entity()` (inclusa la tolleranza `before` non esposta in RDF).
+
+        Ritorna `{qid: {'date', 'precision', 'source', 'source_id'}}`.
+        """
+        qids = [q for q in wikidata_ids if re.fullmatch(r'Q\d+', str(q))]
+        if not qids:
+            return {}
+        today = today or timezone.localdate()
+        candidate_qids = []
+        seen_candidates = set()
+        for i in range(0, len(qids), self.DEATH_CHECK_CHUNK_SIZE):
+            chunk = qids[i:i + self.DEATH_CHECK_CHUNK_SIZE]
+            values = ' '.join(f'wd:{qid}' for qid in chunk)
+            query = sparql_templates.ALIVE_EVIDENCE_CHECK_QUERY.format(values=values)
+            data = self._sparql(query)
+            for binding in data.get('results', {}).get('bindings', []):
+                qid = binding.get('item', {}).get('value', '').split('/')[-1]
+                if not qid or qid in seen_candidates:
+                    continue
+                time_str = binding.get('time', {}).get('value', '')
+                raw_prec = binding.get('precision', {}).get('value')
+                try:
+                    precision = int(raw_prec)
+                except (TypeError, ValueError):
+                    continue
+                parsed = parse_wikidata_time_conservative(time_str, precision)
+                if parsed is None:
+                    continue
+                earliest, _norm_prec = parsed
+                if earliest > today:
+                    continue
+                seen_candidates.add(qid)
+                candidate_qids.append(qid)
+        if not candidate_qids:
+            return {}
+
+        claims_by_qid = self._fetch_claims_batch(candidate_qids)
+        evidence = {}
+        for qid in candidate_qids:
+            claims = claims_by_qid.get(qid)
+            if not isinstance(claims, dict) or _has_truthy_death_claim(claims):
+                continue
+            ev = extract_strongest_time_evidence(
+                claims.get('P1317', []),
+                source=ALIVE_SOURCE_WIKIDATA_P1317,
+                fallback_source_id=f'{qid}:P1317',
+                today=today,
+            )
+            if ev is not None:
+                evidence[qid] = ev
+        return evidence
 
     def qids_with_sitelinks(self, wikidata_ids, wikis):
         """QID, tra quelli passati, con una pagina in almeno una delle wiki

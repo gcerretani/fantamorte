@@ -4,9 +4,37 @@ from datetime import datetime, time, timedelta
 from django.db import models
 from django.contrib.auth.models import User
 from django.utils import timezone
+from wikidata_api.client import (
+    ALIVE_SOURCE_WIKIDATA_P1317,
+    ALIVE_SOURCE_WIKIDATA_P570,
+    TIME_PRECISION_DAY,
+    TIME_PRECISION_MONTH,
+    TIME_PRECISION_YEAR,
+    conservative_earliest_date,
+)
+
+_UNSET = object()
 
 
 class WikipediaPerson(models.Model):
+    ALIVE_PRECISION_YEAR = TIME_PRECISION_YEAR
+    ALIVE_PRECISION_MONTH = TIME_PRECISION_MONTH
+    ALIVE_PRECISION_DAY = TIME_PRECISION_DAY
+    ALIVE_PRECISION_CHOICES = [
+        (ALIVE_PRECISION_DAY, 'Giorno'),
+        (ALIVE_PRECISION_MONTH, 'Mese'),
+        (ALIVE_PRECISION_YEAR, 'Anno'),
+    ]
+    ALIVE_SOURCE_WIKIDATA_P1317 = ALIVE_SOURCE_WIKIDATA_P1317
+    ALIVE_SOURCE_WIKIDATA_P570 = ALIVE_SOURCE_WIKIDATA_P570
+    ALIVE_SOURCE_MANUAL = 'manual'
+    ALIVE_WATERMARK_FIELDS = (
+        'alive_watermark_date',
+        'alive_watermark_precision',
+        'alive_watermark_source',
+        'alive_watermark_source_id',
+    )
+
     wikidata_id = models.CharField(max_length=20, unique=True)
     name_it = models.CharField(max_length=300)
     name_en = models.CharField(max_length=300, blank=True)
@@ -32,6 +60,22 @@ class WikipediaPerson(models.Model):
         default=False,
         help_text="Se True, escluso dai controlli automatici (solo refresh manuale).",
     )
+    alive_watermark_date = models.DateField(
+        null=True, blank=True,
+        help_text='Data conservativa (estremo inferiore) più recente in cui la persona risulta in vita.',
+    )
+    alive_watermark_precision = models.PositiveSmallIntegerField(
+        null=True, blank=True, choices=ALIVE_PRECISION_CHOICES,
+        help_text='Precisione temporale Wikidata della prova di vita (9=anno, 10=mese, 11=giorno).',
+    )
+    alive_watermark_source = models.CharField(
+        max_length=40, blank=True, default='',
+        help_text='Origine della prova di vita (es. wikidata_p1317, wikidata_p570, manual).',
+    )
+    alive_watermark_source_id = models.CharField(
+        max_length=120, blank=True, default='',
+        help_text='Identificativo della sorgente/statement di prova di vita.',
+    )
 
     class Meta:
         verbose_name = 'Persona Wikipedia'
@@ -40,6 +84,199 @@ class WikipediaPerson(models.Model):
 
     def __str__(self):
         return f'{self.name_it} ({self.wikidata_id})'
+
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        instance._update_watermark_snapshot()
+        return instance
+
+    def refresh_from_db(self, using=None, fields=None, *args, **kwargs):
+        if fields is not None:
+            fields = tuple(fields)
+        super().refresh_from_db(using=using, fields=fields, *args, **kwargs)
+        self._update_watermark_snapshot(fields)
+
+    def _watermark_state_from_dict(self):
+        return tuple(
+            self.__dict__.get(field, _UNSET)
+            for field in self.ALIVE_WATERMARK_FIELDS
+        )
+
+    def _update_watermark_snapshot(self, fields=None):
+        if fields is None:
+            self._watermark_snapshot = self._watermark_state_from_dict()
+            return
+        prev = getattr(self, '_watermark_snapshot', None)
+        if prev is None:
+            return
+        target = set(fields)
+        self._watermark_snapshot = tuple(
+            self.__dict__.get(field, _UNSET) if field in target else prev[idx]
+            for idx, field in enumerate(self.ALIVE_WATERMARK_FIELDS)
+        )
+
+    def _sync_watermark_from_db(self):
+        if self.pk is None:
+            return
+        row = (
+            WikipediaPerson.objects.filter(pk=self.pk)
+            .values(*self.ALIVE_WATERMARK_FIELDS)
+            .first()
+        )
+        if row is not None:
+            for field in self.ALIVE_WATERMARK_FIELDS:
+                setattr(self, field, row[field])
+            self._update_watermark_snapshot()
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None:
+            update_fields = tuple(update_fields)
+            kwargs['update_fields'] = update_fields
+
+        if (
+            update_fields is None
+            and self.pk is not None
+            and not self._state.adding
+            and not kwargs.get('force_insert')
+        ):
+            snapshot = getattr(self, '_watermark_snapshot', None)
+            watermark_changed = (
+                snapshot is None
+                or self._watermark_state_from_dict() != snapshot
+            )
+            deferred = self.get_deferred_fields()
+            non_watermark_fields = [
+                f.name for f in self._meta.concrete_fields
+                if not f.primary_key
+                and f.name not in self.ALIVE_WATERMARK_FIELDS
+                and f.attname not in deferred
+            ]
+            if non_watermark_fields:
+                super().save(*args, **{**kwargs, 'update_fields': non_watermark_fields})
+            if watermark_changed:
+                advanced = self.record_alive_evidence(
+                    self.alive_watermark_date,
+                    precision=self.alive_watermark_precision,
+                    source=self.alive_watermark_source,
+                    source_id=self.alive_watermark_source_id,
+                    save=True,
+                )
+                if not advanced:
+                    self._sync_watermark_from_db()
+            return
+
+        touches_watermark = (
+            update_fields is None
+            or 'alive_watermark_date' in update_fields
+            or 'alive_watermark_precision' in update_fields
+        )
+        if (
+            touches_watermark
+            and self.alive_watermark_date is not None
+            and self.alive_watermark_precision is not None
+        ):
+            normalized = conservative_earliest_date(
+                self.alive_watermark_date, self.alive_watermark_precision,
+            )
+            if normalized is not None:
+                self.alive_watermark_date, self.alive_watermark_precision = normalized
+                if update_fields is not None:
+                    kwargs['update_fields'] = list(
+                        dict.fromkeys([
+                            *update_fields,
+                            'alive_watermark_date',
+                            'alive_watermark_precision',
+                        ])
+                    )
+        super().save(*args, **kwargs)
+        self._update_watermark_snapshot(kwargs.get('update_fields'))
+
+    def effective_alive_watermark_date(self):
+        """Estremo inferiore conservativo della prova di vita, oppure None."""
+        normalized = conservative_earliest_date(
+            self.alive_watermark_date, self.alive_watermark_precision,
+        )
+        return normalized[0] if normalized is not None else None
+
+    def is_settled_for_league(self, league, today=None):
+        """True se una lega conclusa è risolta da una prova di vita successiva a `end_date`."""
+        today = today or timezone.localdate()
+        if today <= league.end_date:
+            return False
+        watermark = self.effective_alive_watermark_date()
+        return watermark is not None and watermark <= today and watermark > league.end_date
+
+    def record_alive_evidence(
+        self,
+        evidence_date,
+        *,
+        precision=ALIVE_PRECISION_DAY,
+        source='',
+        source_id='',
+        save=True,
+        respect_frozen=False,
+        today=None,
+    ):
+        """Avanza in modo monotono il watermark di prova di vita.
+
+        Ritorna True se il watermark è avanzato, False se l'evidenza non è
+        utilizzabile, è nel futuro rispetto alla data locale corrente, è
+        bloccata da `data_frozen` (`respect_frozen=True`) o non è più forte
+        di quella già salvata.
+        """
+        normalized = conservative_earliest_date(evidence_date, precision)
+        if normalized is None:
+            return False
+        new_date, new_prec = normalized
+        today = today or timezone.localdate()
+        if new_date > today:
+            return False
+        src = (source or '')[:40]
+        src_id = (source_id or '')[:120]
+
+        if save and self.pk is not None:
+            weaker_watermark = (
+                models.Q(alive_watermark_date__isnull=True)
+                | models.Q(alive_watermark_precision__isnull=True)
+                | models.Q(alive_watermark_precision__lt=self.ALIVE_PRECISION_YEAR)
+                | models.Q(alive_watermark_date__lt=new_date)
+                | models.Q(alive_watermark_date=new_date, alive_watermark_precision__lt=new_prec)
+            )
+            qs = WikipediaPerson.objects.filter(pk=self.pk).filter(weaker_watermark)
+            if respect_frozen:
+                qs = qs.filter(data_frozen=False)
+            updated = qs.update(
+                alive_watermark_date=new_date,
+                alive_watermark_precision=new_prec,
+                alive_watermark_source=src,
+                alive_watermark_source_id=src_id,
+            )
+            if not updated:
+                self._sync_watermark_from_db()
+                return False
+            self.alive_watermark_date = new_date
+            self.alive_watermark_precision = new_prec
+            self.alive_watermark_source = src
+            self.alive_watermark_source_id = src_id
+            self._update_watermark_snapshot()
+            return True
+
+        if respect_frozen and self.data_frozen:
+            return False
+        current = conservative_earliest_date(
+            self.alive_watermark_date, self.alive_watermark_precision,
+        )
+        if current is not None and (new_date, new_prec) <= current:
+            return False
+        self.alive_watermark_date = new_date
+        self.alive_watermark_precision = new_prec
+        self.alive_watermark_source = src
+        self.alive_watermark_source_id = src_id
+        if save:
+            self.save()
+        return True
 
     def get_age_at_death(self):
         if not self.is_dead:
