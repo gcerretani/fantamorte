@@ -335,6 +335,49 @@ class AliveWatermarkModelTest(TestCase):
         self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 15))
         self.assertEqual(self.person.alive_watermark_source_id, 'oct')
 
+    def test_partial_refresh_of_deferred_field_preserves_unsaved_watermark_edits(self):
+        """Accedere a un campo deferred (es. `claims_cache`) non deve marcare come salvato un watermark modificato."""
+        deferred = WikipediaPerson.objects.defer('claims_cache').get(pk=self.person.pk)
+        deferred.alive_watermark_date = date(2026, 10, 15)
+        deferred.alive_watermark_precision = 11
+        deferred.alive_watermark_source = WikipediaPerson.ALIVE_SOURCE_MANUAL
+        deferred.alive_watermark_source_id = 'pending-edit'
+
+        # Accessing deferred claims_cache triggers refresh_from_db(fields=['claims_cache'])
+        _ = deferred.claims_cache
+        # Explicit partial refresh of another unrelated field must also preserve unsaved watermark edits
+        deferred.refresh_from_db(fields=['name_it'])
+
+        deferred.save()
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(self.person.alive_watermark_precision, 11)
+        self.assertEqual(self.person.alive_watermark_source, WikipediaPerson.ALIVE_SOURCE_MANUAL)
+        self.assertEqual(self.person.alive_watermark_source_id, 'pending-edit')
+
+        # Full refresh_from_db() reloads and snapshots the DB state cleanly
+        deferred.alive_watermark_date = date(2026, 11, 20)
+        deferred.refresh_from_db()
+        self.assertEqual(deferred.alive_watermark_date, date(2026, 10, 15))
+
+    def test_deferred_watermark_read_then_unrelated_save_still_preserves_db_watermark(self):
+        """Leggere un campo watermark deferred e poi fare un save() non correlato preserva il DB."""
+        today = date(2026, 12, 30)
+        deferred = WikipediaPerson.objects.only('name_it').get(pk=self.person.pk)
+        # Read deferred watermark date while DB is still None -> partial refresh of alive_watermark_date
+        self.assertIsNone(deferred.alive_watermark_date)
+
+        # Concurrently advance DB watermark to October
+        self.person.record_alive_evidence(
+            date(2026, 10, 15), precision=11, source='wikidata_p1317', source_id='oct', today=today,
+        )
+        deferred.name_it = 'Edited After Deferred Read'
+        deferred.save()
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.name_it, 'Edited After Deferred Read')
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(self.person.alive_watermark_source_id, 'oct')
+
     def test_django_admin_unrelated_edit_preserves_concurrently_advanced_watermark(self):
         """Django Admin (WikidataPersonAdmin + DeathAdmin.confirm_deaths) preserva il watermark."""
         for field in WikipediaPerson.ALIVE_WATERMARK_FIELDS:

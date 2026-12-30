@@ -848,14 +848,53 @@ class ExtractAliveEvidenceClaimsTest(TestCase):
         self.assertEqual(ev_pref['date'], date(2025, 6, 15))
         self.assertEqual(ev_pref['source_id'], 'Q42$pref')
 
-        # Combining conservative P570 with stronger P1317 picks the stronger of the two
+        # Conflicting P1317 later than earliest possible P570 must NOT override P570
         combined = {
             'P570': claims['P570'],
             'P1317': [self._time_claim('+2024-08-01T00:00:00Z', 11, claim_id='Q42$fl')],
         }
         ev_comb = client_module.extract_alive_evidence_from_claims(combined, today=self.TODAY)
-        self.assertEqual(ev_comb['date'], date(2024, 8, 1))
-        self.assertEqual(ev_comb['source'], client_module.ALIVE_SOURCE_WIKIDATA_P1317)
+        self.assertEqual(ev_comb['date'], date(2024, 3, 10))
+        self.assertEqual(ev_comb['source'], client_module.ALIVE_SOURCE_WIKIDATA_P570)
+
+    def test_p1317_does_not_override_uncertain_or_earlier_truthy_p570_but_works_with_deprecated_or_novalue_p570(self):
+        p1317 = [self._time_claim('+2026-10-01T00:00:00Z', 11, claim_id='Q42$fl')]
+
+        # Uncertain, sub-year, or somevalue truthy P570 -> P1317 must NOT be accepted
+        for bad_p570 in (
+            self._time_claim(
+                '+2026-08-01T00:00:00Z', 11, qualifiers=self._qualifier('P1480', 'Q5727902'),
+            ),
+            self._time_claim('+2020-00-00T00:00:00Z', 8),
+            {'id': 'Q42$unk', 'rank': 'normal', 'mainsnak': {'snaktype': 'somevalue'}},
+        ):
+            self.assertIsNone(
+                client_module.extract_alive_evidence_from_claims(
+                    {'P570': [bad_p570], 'P1317': p1317}, today=self.TODAY,
+                ),
+            )
+
+        # Single certain P570 earlier than conflicting P1317 -> uses P570, not P1317
+        ev_conflict = client_module.extract_alive_evidence_from_claims(
+            {
+                'P570': [self._time_claim('+2026-08-01T00:00:00Z', 11, claim_id='Q42$d')],
+                'P1317': p1317,
+            },
+            today=self.TODAY,
+        )
+        self.assertEqual(ev_conflict['date'], date(2026, 8, 1))
+        self.assertEqual(ev_conflict['source'], client_module.ALIVE_SOURCE_WIKIDATA_P570)
+
+        # Deprecated or novalue P570 does not block valid P1317
+        for benign_p570 in (
+            self._time_claim('+2026-08-01T00:00:00Z', 11, rank='deprecated'),
+            {'id': 'Q42$none', 'rank': 'normal', 'mainsnak': {'snaktype': 'novalue'}},
+        ):
+            ev_ok = client_module.extract_alive_evidence_from_claims(
+                {'P570': [benign_p570], 'P1317': p1317}, today=self.TODAY,
+            )
+            self.assertEqual(ev_ok['date'], date(2026, 10, 1))
+            self.assertEqual(ev_ok['source'], client_module.ALIVE_SOURCE_WIKIDATA_P1317)
 
     def test_p570_rejected_if_any_truthy_claim_is_uncertain_low_precision_somevalue_or_future(self):
         valid = self._time_claim('+2025-06-15T00:00:00Z', 11, claim_id='Q42$valid')
@@ -1127,6 +1166,47 @@ class CheckAliveEvidenceBatchTest(TestCase):
         self.assertEqual(list(result.keys()), ['Q1'])
         self.assertEqual(result['Q1']['date'], date(2026, 9, 20))
         self.assertEqual(result['Q1']['source_id'], 'Q1-past')
+
+    def test_batch_withholds_proof_of_life_when_fresh_json_has_truthy_p570(self):
+        client = WikidataClient()
+        sparql_resp = {'results': {'bindings': [
+            {
+                'item': {'value': f'http://www.wikidata.org/entity/{qid}'},
+                'stmt': {'value': f'http://www.wikidata.org/entity/statement/{qid}-fl'},
+                'time': {'value': '2026-10-01T00:00:00Z'},
+                'precision': {'value': '11'},
+            }
+            for qid in ('Q1', 'Q2', 'Q3', 'Q4')
+        ]}}
+        p1317 = [self._p1317_claim('+2026-10-01T00:00:00Z', 11, claim_id='fl')]
+        wb_payload = {'entities': {
+            # Q1: fresh in-season P570 alongside post-season P1317 -> must withhold
+            'Q1': {'claims': {
+                'P1317': p1317,
+                'P570': [self._p1317_claim('+2026-08-01T00:00:00Z', 11, claim_id='Q1-d')],
+            }},
+            # Q2: fresh somevalue P570 -> must withhold
+            'Q2': {'claims': {
+                'P1317': p1317,
+                'P570': [{'id': 'Q2-d', 'rank': 'normal', 'mainsnak': {'snaktype': 'somevalue'}}],
+            }},
+            # Q3: only deprecated P570 -> P1317 allowed
+            'Q3': {'claims': {
+                'P1317': [self._p1317_claim('+2026-10-01T00:00:00Z', 11, claim_id='Q3-fl')],
+                'P570': [self._p1317_claim('+2026-08-01T00:00:00Z', 11, rank='deprecated', claim_id='Q3-d')],
+            }},
+            # Q4: only novalue P570 -> P1317 allowed
+            'Q4': {'claims': {
+                'P1317': [self._p1317_claim('+2026-10-01T00:00:00Z', 11, claim_id='Q4-fl')],
+                'P570': [{'id': 'Q4-d', 'rank': 'normal', 'mainsnak': {'snaktype': 'novalue'}}],
+            }},
+        }}
+        with patch.object(client, '_sparql', return_value=sparql_resp), \
+                patch.object(client, '_get', return_value=wb_payload):
+            result = client.check_alive_evidence_batch(['Q1', 'Q2', 'Q3', 'Q4'], today=date(2026, 12, 30))
+        self.assertEqual(set(result.keys()), {'Q3', 'Q4'})
+        self.assertEqual(result['Q3']['date'], date(2026, 10, 1))
+        self.assertEqual(result['Q4']['date'], date(2026, 10, 1))
 
     def test_empty_or_invalid_qids_make_no_network_call(self):
         client = WikidataClient()

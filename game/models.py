@@ -88,12 +88,14 @@ class WikipediaPerson(models.Model):
     @classmethod
     def from_db(cls, db, field_names, values):
         instance = super().from_db(db, field_names, values)
-        instance._capture_watermark_snapshot()
+        instance._update_watermark_snapshot()
         return instance
 
-    def refresh_from_db(self, *args, **kwargs):
-        super().refresh_from_db(*args, **kwargs)
-        self._capture_watermark_snapshot()
+    def refresh_from_db(self, using=None, fields=None, *args, **kwargs):
+        if fields is not None:
+            fields = tuple(fields)
+        super().refresh_from_db(using=using, fields=fields, *args, **kwargs)
+        self._update_watermark_snapshot(fields)
 
     def _watermark_state_from_dict(self):
         return tuple(
@@ -101,8 +103,18 @@ class WikipediaPerson(models.Model):
             for field in self.ALIVE_WATERMARK_FIELDS
         )
 
-    def _capture_watermark_snapshot(self):
-        self._watermark_snapshot = self._watermark_state_from_dict()
+    def _update_watermark_snapshot(self, fields=None):
+        if fields is None:
+            self._watermark_snapshot = self._watermark_state_from_dict()
+            return
+        prev = getattr(self, '_watermark_snapshot', None)
+        if prev is None:
+            return
+        target = set(fields)
+        self._watermark_snapshot = tuple(
+            self.__dict__.get(field, _UNSET) if field in target else prev[idx]
+            for idx, field in enumerate(self.ALIVE_WATERMARK_FIELDS)
+        )
 
     def _sync_watermark_from_db(self):
         if self.pk is None:
@@ -115,7 +127,7 @@ class WikipediaPerson(models.Model):
         if row is not None:
             for field in self.ALIVE_WATERMARK_FIELDS:
                 setattr(self, field, row[field])
-            self._capture_watermark_snapshot()
+            self._update_watermark_snapshot()
 
     def save(self, *args, **kwargs):
         update_fields = kwargs.get('update_fields')
@@ -179,8 +191,7 @@ class WikipediaPerson(models.Model):
                         ])
                     )
         super().save(*args, **kwargs)
-        if update_fields is None or any(f in update_fields for f in self.ALIVE_WATERMARK_FIELDS):
-            self._capture_watermark_snapshot()
+        self._update_watermark_snapshot(kwargs.get('update_fields'))
 
     def effective_alive_watermark_date(self):
         """Estremo inferiore conservativo della prova di vita, oppure None."""
@@ -249,7 +260,7 @@ class WikipediaPerson(models.Model):
             self.alive_watermark_precision = new_prec
             self.alive_watermark_source = src
             self.alive_watermark_source_id = src_id
-            self._capture_watermark_snapshot()
+            self._update_watermark_snapshot()
             return True
 
         if respect_frozen and self.data_frozen:

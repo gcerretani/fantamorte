@@ -278,36 +278,41 @@ def extract_conservative_death_evidence(
     return earliest_ev
 
 
+def _has_truthy_death_claim(claims):
+    """True se esistono claim truthy `P570` (escluso `novalue`) che indicano un possibile decesso."""
+    for claim in select_truthy_claims(claims.get('P570', [])):
+        snak = claim.get('mainsnak', {})
+        if isinstance(snak, dict) and snak.get('snaktype') == 'novalue':
+            continue
+        return True
+    return False
+
+
 def extract_alive_evidence_from_claims(claims, wikidata_id='', *, today=None):
     """Estrae la prova di vita più forte dai claim Wikidata (`P1317` e `P570`).
 
-    L'assenza di `P570` non produce mai prova di vita.
+    Se esistono claim truthy `P570` (escluso `novalue`), usa esclusivamente il
+    limite inferiore conservativo di `P570` così che un `P1317` in conflitto non
+    possa mai superare una possibile data di morte (né aggirare un `P570`
+    incerto o senza data). L'assenza di `P570` non produce mai prova di vita.
     """
     if not isinstance(claims, dict):
         return None
     today = today or timezone.localdate()
     prefix = f'{wikidata_id}:' if wikidata_id else ''
-    candidates = [
-        extract_strongest_time_evidence(
-            claims.get('P1317', []),
-            source=ALIVE_SOURCE_WIKIDATA_P1317,
-            fallback_source_id=f'{prefix}P1317',
-            today=today,
-        ),
-        extract_conservative_death_evidence(
+    if _has_truthy_death_claim(claims):
+        return extract_conservative_death_evidence(
             claims.get('P570', []),
             source=ALIVE_SOURCE_WIKIDATA_P570,
             fallback_source_id=f'{prefix}P570',
             today=today,
-        ),
-    ]
-    best = None
-    for candidate in candidates:
-        if candidate is None:
-            continue
-        if best is None or (candidate['date'], candidate['precision']) > (best['date'], best['precision']):
-            best = candidate
-    return best
+        )
+    return extract_strongest_time_evidence(
+        claims.get('P1317', []),
+        source=ALIVE_SOURCE_WIKIDATA_P1317,
+        fallback_source_id=f'{prefix}P1317',
+        today=today,
+    )
 
 
 class WikidataClient:
@@ -722,7 +727,7 @@ class WikidataClient:
         evidence = {}
         for qid in candidate_qids:
             claims = claims_by_qid.get(qid)
-            if not isinstance(claims, dict):
+            if not isinstance(claims, dict) or _has_truthy_death_claim(claims):
                 continue
             ev = extract_strongest_time_evidence(
                 claims.get('P1317', []),
