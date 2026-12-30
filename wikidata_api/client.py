@@ -6,6 +6,7 @@ import requests
 from datetime import date, datetime
 from django.conf import settings
 from django.core.cache import cache
+from django.utils import timezone
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from . import sparql as sparql_templates
@@ -171,27 +172,61 @@ def select_truthy_claims(claim_list):
     return preferred or non_deprecated
 
 
-def extract_strongest_time_evidence(claim_list, *, source, fallback_source_id=''):
+UNCERTAIN_TIME_QUALIFIERS = frozenset({
+    'P1480',  # sourcing circumstances (circa, presumably, possibly, disputed, ...)
+    'P5102',  # nature of statement (presumably, possibly, allegedly, ...)
+    'P1319',  # earliest date (true date may be earlier than nominal value)
+    'P1326',  # latest date (true date is at latest / before nominal value)
+})
+
+
+def _has_uncertain_time_qualifiers(claim):
+    qualifiers = claim.get('qualifiers')
+    if not isinstance(qualifiers, dict):
+        return False
+    return any(qualifiers.get(prop) for prop in UNCERTAIN_TIME_QUALIFIERS)
+
+
+def _parse_time_claim_conservative(claim):
+    """Estrae `(earliest_date, normalized_precision)` da un singolo claim temporale.
+
+    Ritorna `None` se il claim non è un valore temporale conservativo affidabile
+    (es. qualificatori di incertezza come P1480 circa/presumably, tolleranza
+    `before > 0`, precisione < anno, data non valida).
+    """
+    if _has_uncertain_time_qualifiers(claim):
+        return None
+    snak = claim.get('mainsnak', {})
+    if not isinstance(snak, dict) or snak.get('snaktype') != 'value':
+        return None
+    dv = snak.get('datavalue', {})
+    if not isinstance(dv, dict):
+        return None
+    dv_type = dv.get('type')
+    if dv_type is not None and dv_type != 'time':
+        return None
+    val = dv.get('value', {})
+    if not isinstance(val, dict):
+        return None
+    if val.get('before') not in (None, 0):
+        return None
+    return parse_wikidata_time_conservative(val.get('time', ''), val.get('precision'))
+
+
+def extract_strongest_time_evidence(
+    claim_list, *, source, fallback_source_id='', today=None,
+):
     """Estrae la prova temporale conservativa più forte da una lista di claim."""
+    today = today or timezone.localdate()
     best = None
     best_key = None
     for claim in select_truthy_claims(claim_list):
-        snak = claim.get('mainsnak', {})
-        if not isinstance(snak, dict) or snak.get('snaktype') != 'value':
-            continue
-        dv = snak.get('datavalue', {})
-        if not isinstance(dv, dict):
-            continue
-        dv_type = dv.get('type')
-        if dv_type is not None and dv_type != 'time':
-            continue
-        val = dv.get('value', {})
-        if not isinstance(val, dict):
-            continue
-        parsed = parse_wikidata_time_conservative(val.get('time', ''), val.get('precision'))
+        parsed = _parse_time_claim_conservative(claim)
         if parsed is None:
             continue
         earliest, norm_prec = parsed
+        if earliest > today:
+            continue
         key = (earliest, norm_prec)
         if best_key is None or key > best_key:
             best_key = key
@@ -204,24 +239,65 @@ def extract_strongest_time_evidence(claim_list, *, source, fallback_source_id=''
     return best
 
 
-def extract_alive_evidence_from_claims(claims, wikidata_id=''):
+def extract_conservative_death_evidence(
+    claim_list, *, source=ALIVE_SOURCE_WIKIDATA_P570, fallback_source_id='', today=None,
+):
+    """Estrae l'estremo inferiore conservativo dai claim truthy di morte (`P570`).
+
+    A differenza di `P1317` (eventi di vita multipli, dove vale il massimo),
+    più claim `P570` allo stesso rank migliore rappresentano date di morte in
+    conflitto: una persona muore una sola volta, quindi è conservativo solo
+    l'estremo inferiore **minimo** tra tutti i claim truthy. Se un qualsiasi
+    claim truthy (escluso `novalue`) è incerto, di precisione < anno, senza
+    data (`somevalue`) o nel futuro, non si può garantire un estremo inferiore
+    affidabile e si ritorna `None`.
+    """
+    today = today or timezone.localdate()
+    earliest_ev = None
+    earliest_key = None
+    for claim in select_truthy_claims(claim_list):
+        snak = claim.get('mainsnak', {})
+        if isinstance(snak, dict) and snak.get('snaktype') == 'novalue':
+            continue
+        parsed = _parse_time_claim_conservative(claim)
+        if parsed is None:
+            return None
+        earliest, norm_prec = parsed
+        if earliest > today:
+            return None
+        key = (earliest, norm_prec)
+        if earliest_key is None or key < earliest_key:
+            earliest_key = key
+            earliest_ev = {
+                'date': earliest,
+                'precision': norm_prec,
+                'source': source,
+                'source_id': claim.get('id') or fallback_source_id,
+            }
+    return earliest_ev
+
+
+def extract_alive_evidence_from_claims(claims, wikidata_id='', *, today=None):
     """Estrae la prova di vita più forte dai claim Wikidata (`P1317` e `P570`).
 
     L'assenza di `P570` non produce mai prova di vita.
     """
     if not isinstance(claims, dict):
         return None
+    today = today or timezone.localdate()
     prefix = f'{wikidata_id}:' if wikidata_id else ''
     candidates = [
         extract_strongest_time_evidence(
             claims.get('P1317', []),
             source=ALIVE_SOURCE_WIKIDATA_P1317,
             fallback_source_id=f'{prefix}P1317',
+            today=today,
         ),
-        extract_strongest_time_evidence(
+        extract_conservative_death_evidence(
             claims.get('P570', []),
             source=ALIVE_SOURCE_WIKIDATA_P570,
             fallback_source_id=f'{prefix}P570',
+            today=today,
         ),
     ]
     best = None
@@ -580,7 +656,7 @@ class WikidataClient:
                     dead.append(qid)
         return dead
 
-    def check_alive_evidence_batch(self, wikidata_ids):
+    def check_alive_evidence_batch(self, wikidata_ids, *, today=None):
         """QID con prova di vita `P1317` (floruit) e relativa precisione conservativa.
 
         Ritorna `{qid: {'date', 'precision', 'source', 'source_id'}}`.
@@ -588,6 +664,7 @@ class WikidataClient:
         qids = [q for q in wikidata_ids if re.fullmatch(r'Q\d+', str(q))]
         if not qids:
             return {}
+        today = today or timezone.localdate()
         evidence = {}
         for i in range(0, len(qids), self.DEATH_CHECK_CHUNK_SIZE):
             chunk = qids[i:i + self.DEATH_CHECK_CHUNK_SIZE]
@@ -608,6 +685,8 @@ class WikidataClient:
                 if parsed is None:
                     continue
                 earliest, norm_prec = parsed
+                if earliest > today:
+                    continue
                 stmt_uri = binding.get('stmt', {}).get('value', '')
                 source_id = stmt_uri.rsplit('/', 1)[-1] if stmt_uri else f'{qid}:P1317'
                 current = evidence.get(qid)

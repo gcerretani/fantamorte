@@ -5,6 +5,8 @@ Coprono solo le funzioni pure/whitelist (`detect_age_bonus`,
 rete viene bloccata patchando `WikidataClient._get` così un eventuale bug
 che la invocasse comunque farebbe fallire il test.
 """
+import calendar
+import random
 from datetime import date
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +15,7 @@ from django.test import TestCase
 
 from game.models import BonusType
 from . import client as client_module
+from . import sparql as sparql_templates
 from .client import WikidataClient
 
 
@@ -679,23 +682,42 @@ class ParseWikidataTimeConservativeTest(TestCase):
 
 
 class ExtractAliveEvidenceClaimsTest(TestCase):
-    """Estrazione prove di vita da claim Wikidata (P1317/P570) e rank."""
+    """Estrazione prove di vita da claim Wikidata (P1317/P570), rank, conflitti e incertezza."""
 
-    def _time_claim(self, time_str, precision, *, rank='normal', claim_id='Q1$c1'):
-        return {
+    TODAY = date(2026, 12, 30)
+
+    def _time_claim(
+        self, time_str, precision, *, rank='normal', claim_id='Q1$c1',
+        qualifiers=None, before=0,
+    ):
+        claim = {
             'id': claim_id,
             'rank': rank,
             'mainsnak': {
                 'snaktype': 'value',
                 'datavalue': {
                     'type': 'time',
-                    'value': {'time': time_str, 'precision': precision},
+                    'value': {'time': time_str, 'precision': precision, 'before': before},
                 },
             },
         }
+        if qualifiers is not None:
+            claim['qualifiers'] = qualifiers
+        return claim
+
+    def _qualifier(self, prop, qid='Q5727902'):
+        return {
+            prop: [{
+                'snaktype': 'value',
+                'property': prop,
+                'datavalue': {'type': 'wikibase-entityid', 'value': {'id': qid}},
+            }],
+        }
 
     def test_missing_p570_and_p1317_returns_none(self):
-        self.assertIsNone(client_module.extract_alive_evidence_from_claims({}, wikidata_id='Q42'))
+        self.assertIsNone(
+            client_module.extract_alive_evidence_from_claims({}, wikidata_id='Q42', today=self.TODAY),
+        )
 
     def test_deprecated_claim_is_ignored_and_preferred_wins_over_normal(self):
         claims = {
@@ -705,7 +727,9 @@ class ExtractAliveEvidenceClaimsTest(TestCase):
                 self._time_claim('+2026-08-14T00:00:00Z', 11, rank='preferred', claim_id='Q42$pref'),
             ],
         }
-        ev = client_module.extract_alive_evidence_from_claims(claims, wikidata_id='Q42')
+        ev = client_module.extract_alive_evidence_from_claims(
+            claims, wikidata_id='Q42', today=self.TODAY,
+        )
         self.assertEqual(ev, {
             'date': date(2026, 8, 14),
             'precision': 11,
@@ -721,10 +745,167 @@ class ExtractAliveEvidenceClaimsTest(TestCase):
                 {'mainsnak': {'snaktype': 'novalue'}},
             ],
         }
-        ev = client_module.extract_alive_evidence_from_claims(claims, wikidata_id='Q42')
+        ev = client_module.extract_alive_evidence_from_claims(
+            claims, wikidata_id='Q42', today=self.TODAY,
+        )
         self.assertEqual(ev['date'], date(2026, 10, 1))
         self.assertEqual(ev['precision'], 10)
         self.assertEqual(ev['source_id'], 'Q42$m202610')
+
+    def test_future_p1317_claim_is_rejected_and_does_not_shadow_valid_past_claim(self):
+        claims = {
+            'P1317': [
+                self._time_claim('+2026-09-20T00:00:00Z', 11, claim_id='Q42$valid'),
+                self._time_claim('+2027-00-00T00:00:00Z', 9, claim_id='Q42$future'),
+            ],
+        }
+        ev = client_module.extract_alive_evidence_from_claims(
+            claims, wikidata_id='Q42', today=date(2026, 10, 1),
+        )
+        self.assertEqual(ev['date'], date(2026, 9, 20))
+        self.assertEqual(ev['source_id'], 'Q42$valid')
+
+        only_future = {'P1317': [self._time_claim('+2027-00-00T00:00:00Z', 9, claim_id='Q42$future')]}
+        self.assertIsNone(
+            client_module.extract_alive_evidence_from_claims(
+                only_future, wikidata_id='Q42', today=date(2026, 10, 1),
+            ),
+        )
+
+    def test_uncertain_qualifiers_and_before_tolerance_are_rejected(self):
+        for prop in ('P1480', 'P5102', 'P1319', 'P1326'):
+            claim = self._time_claim(
+                '+2026-10-01T00:00:00Z', 11, qualifiers=self._qualifier(prop),
+            )
+            self.assertIsNone(
+                client_module.extract_alive_evidence_from_claims({'P1317': [claim]}, today=self.TODAY),
+                f'Expected P1317 with {prop} qualifier to be rejected',
+            )
+            self.assertIsNone(
+                client_module.extract_alive_evidence_from_claims({'P570': [claim]}, today=self.TODAY),
+                f'Expected P570 with {prop} qualifier to be rejected',
+            )
+
+        with_before = self._time_claim('+2026-10-01T00:00:00Z', 11, before=1)
+        self.assertIsNone(
+            client_module.extract_alive_evidence_from_claims({'P1317': [with_before]}, today=self.TODAY),
+        )
+        self.assertIsNone(
+            client_module.extract_alive_evidence_from_claims({'P570': [with_before]}, today=self.TODAY),
+        )
+
+        # An uncertain P1317 must not shadow another certain P1317
+        mixed_p1317 = {
+            'P1317': [
+                self._time_claim('+2025-05-01T00:00:00Z', 11, claim_id='Q42$certain'),
+                self._time_claim(
+                    '+2026-10-01T00:00:00Z', 11, claim_id='Q42$circa',
+                    qualifiers=self._qualifier('P1480', 'Q5727902'),
+                ),
+            ],
+        }
+        ev = client_module.extract_alive_evidence_from_claims(mixed_p1317, today=self.TODAY)
+        self.assertEqual(ev['date'], date(2025, 5, 1))
+        self.assertEqual(ev['source_id'], 'Q42$certain')
+
+    def test_conflicting_p570_claims_use_earliest_conservative_bound(self):
+        claims = {
+            'P570': [
+                self._time_claim('+2025-06-15T00:00:00Z', 11, claim_id='Q42$late'),
+                self._time_claim('+2024-03-10T00:00:00Z', 11, claim_id='Q42$early'),
+            ],
+        }
+        ev = client_module.extract_alive_evidence_from_claims(
+            claims, wikidata_id='Q42', today=self.TODAY,
+        )
+        self.assertEqual(ev, {
+            'date': date(2024, 3, 10),
+            'precision': 11,
+            'source': client_module.ALIVE_SOURCE_WIKIDATA_P570,
+            'source_id': 'Q42$early',
+        })
+
+        # Same lower bound: lower (more conservative) precision wins for conflicting P570
+        tie_claims = {
+            'P570': [
+                self._time_claim('+2025-01-01T00:00:00Z', 11, claim_id='Q42$day'),
+                self._time_claim('+2025-00-00T00:00:00Z', 9, claim_id='Q42$year'),
+            ],
+        }
+        ev_tie = client_module.extract_alive_evidence_from_claims(tie_claims, today=self.TODAY)
+        self.assertEqual(ev_tie['date'], date(2025, 1, 1))
+        self.assertEqual(ev_tie['precision'], 9)
+
+        # Preferred P570 still wins over normal
+        pref_claims = {
+            'P570': [
+                self._time_claim('+2024-03-10T00:00:00Z', 11, rank='normal', claim_id='Q42$norm'),
+                self._time_claim('+2025-06-15T00:00:00Z', 11, rank='preferred', claim_id='Q42$pref'),
+            ],
+        }
+        ev_pref = client_module.extract_alive_evidence_from_claims(pref_claims, today=self.TODAY)
+        self.assertEqual(ev_pref['date'], date(2025, 6, 15))
+        self.assertEqual(ev_pref['source_id'], 'Q42$pref')
+
+        # Combining conservative P570 with stronger P1317 picks the stronger of the two
+        combined = {
+            'P570': claims['P570'],
+            'P1317': [self._time_claim('+2024-08-01T00:00:00Z', 11, claim_id='Q42$fl')],
+        }
+        ev_comb = client_module.extract_alive_evidence_from_claims(combined, today=self.TODAY)
+        self.assertEqual(ev_comb['date'], date(2024, 8, 1))
+        self.assertEqual(ev_comb['source'], client_module.ALIVE_SOURCE_WIKIDATA_P1317)
+
+    def test_p570_rejected_if_any_truthy_claim_is_uncertain_low_precision_somevalue_or_future(self):
+        valid = self._time_claim('+2025-06-15T00:00:00Z', 11, claim_id='Q42$valid')
+        for bad_claim in (
+            self._time_claim(
+                '+2024-03-10T00:00:00Z', 11, claim_id='Q42$circa',
+                qualifiers=self._qualifier('P1480', 'Q5727902'),
+            ),
+            self._time_claim('+2020-00-00T00:00:00Z', 8, claim_id='Q42$decade'),
+            {'id': 'Q42$unknown', 'rank': 'normal', 'mainsnak': {'snaktype': 'somevalue'}},
+            self._time_claim('+2027-06-01T00:00:00Z', 11, claim_id='Q42$future'),
+        ):
+            self.assertIsNone(
+                client_module.extract_conservative_death_evidence(
+                    [valid, bad_claim], today=self.TODAY,
+                ),
+            )
+
+    def test_property_conflicting_p570_bound_never_exceeds_any_truthy_claim_interval(self):
+        rng = random.Random(5702026)
+        today = date(2026, 12, 30)
+        for _ in range(200):
+            count = rng.randint(1, 4)
+            claims = []
+            for idx in range(count):
+                year = rng.randint(2015, 2028)
+                month = rng.randint(1, 12)
+                day = rng.randint(1, calendar.monthrange(year, month)[1])
+                prec = rng.choice([8, 9, 10, 11])
+                qual = self._qualifier('P1480') if rng.random() < 0.15 else None
+                rank = rng.choice(['normal', 'normal', 'normal', 'preferred', 'deprecated'])
+                claims.append(
+                    self._time_claim(
+                        f'+{year:04d}-{month:02d}-{day:02d}T00:00:00Z',
+                        prec,
+                        rank=rank,
+                        claim_id=f'Q1$c{idx}',
+                        qualifiers=qual,
+                    )
+                )
+            ev = client_module.extract_conservative_death_evidence(claims, today=today)
+            truthy = client_module.select_truthy_claims(claims)
+            if ev is not None:
+                self.assertLessEqual(ev['date'], today)
+                for c in truthy:
+                    self.assertFalse(client_module._has_uncertain_time_qualifiers(c))
+                    parsed = client_module._parse_time_claim_conservative(c)
+                    self.assertIsNotNone(parsed)
+                    earliest, norm_prec = parsed
+                    self.assertLessEqual(earliest, today)
+                    self.assertLessEqual((ev['date'], ev['precision']), (earliest, norm_prec))
 
     def test_get_entity_includes_alive_evidence_from_p1317(self):
         client = WikidataClient()
@@ -749,6 +930,11 @@ class ExtractAliveEvidenceClaimsTest(TestCase):
 class CheckAliveEvidenceBatchTest(TestCase):
     """Batch SPARQL `check_alive_evidence_batch` per P1317 con precisione."""
 
+    def test_sparql_query_excludes_uncertain_qualifiers_and_formats_cleanly(self):
+        rendered = sparql_templates.ALIVE_EVIDENCE_CHECK_QUERY.format(values='wd:Q1 wd:Q2')
+        for prop in ('P1480', 'P5102', 'P1319', 'P1326'):
+            self.assertIn(f'FILTER NOT EXISTS {{ ?stmt pq:{prop} ', rendered)
+
     def test_parses_precision_keeps_strongest_and_chunks(self):
         client = WikidataClient()
         chunk_size = client.DEATH_CHECK_CHUNK_SIZE
@@ -771,12 +957,12 @@ class CheckAliveEvidenceBatchTest(TestCase):
             {
                 'item': {'value': f'http://www.wikidata.org/entity/Q{chunk_size + 1}'},
                 'stmt': {'value': f'http://www.wikidata.org/entity/statement/Q{chunk_size + 1}-y'},
-                'time': {'value': '2027-06-01T00:00:00Z'},
-                'precision': {'value': '9'},   # clamps to 2027-01-01
+                'time': {'value': '2026-06-01T00:00:00Z'},
+                'precision': {'value': '9'},   # clamps to 2026-01-01
             },
         ]}}
         with patch.object(client, '_sparql', side_effect=[resp1, resp2]) as mock_sparql:
-            result = client.check_alive_evidence_batch(qids)
+            result = client.check_alive_evidence_batch(qids, today=date(2026, 12, 30))
         self.assertEqual(mock_sparql.call_count, 2)
         self.assertEqual(result['Q1'], {
             'date': date(2026, 10, 1),
@@ -785,11 +971,39 @@ class CheckAliveEvidenceBatchTest(TestCase):
             'source_id': 'Q1-new',
         })
         self.assertEqual(result[f'Q{chunk_size + 1}'], {
-            'date': date(2027, 1, 1),
+            'date': date(2026, 1, 1),
             'precision': 9,
             'source': client_module.ALIVE_SOURCE_WIKIDATA_P1317,
             'source_id': f'Q{chunk_size + 1}-y',
         })
+
+    def test_future_bindings_are_ignored_without_shadowing_valid_bindings(self):
+        client = WikidataClient()
+        resp = {'results': {'bindings': [
+            {
+                'item': {'value': 'http://www.wikidata.org/entity/Q1'},
+                'stmt': {'value': 'http://www.wikidata.org/entity/statement/Q1-past'},
+                'time': {'value': '2026-09-20T00:00:00Z'},
+                'precision': {'value': '11'},
+            },
+            {
+                'item': {'value': 'http://www.wikidata.org/entity/Q1'},
+                'stmt': {'value': 'http://www.wikidata.org/entity/statement/Q1-future'},
+                'time': {'value': '2027-01-01T00:00:00Z'},
+                'precision': {'value': '9'},
+            },
+            {
+                'item': {'value': 'http://www.wikidata.org/entity/Q2'},
+                'stmt': {'value': 'http://www.wikidata.org/entity/statement/Q2-future'},
+                'time': {'value': '2027-05-01T00:00:00Z'},
+                'precision': {'value': '11'},
+            },
+        ]}}
+        with patch.object(client, '_sparql', return_value=resp):
+            result = client.check_alive_evidence_batch(['Q1', 'Q2'], today=date(2026, 10, 1))
+        self.assertEqual(list(result.keys()), ['Q1'])
+        self.assertEqual(result['Q1']['date'], date(2026, 9, 20))
+        self.assertEqual(result['Q1']['source_id'], 'Q1-past')
 
     def test_empty_or_invalid_qids_make_no_network_call(self):
         client = WikidataClient()

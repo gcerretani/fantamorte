@@ -11,7 +11,10 @@ from django.test import TestCase
 from django.utils import timezone
 
 from game import scoring
-from game.management.commands.check_deaths import polling_candidates
+from game.management.commands.check_deaths import (
+    polling_candidates,
+    unsettled_closed_candidates,
+)
 from game.models import Death, League, SiteSettings, Team, TeamMember, WikipediaPerson
 from game.person_sync import sync_person_from_entity
 from wikidata_api.client import (
@@ -49,8 +52,8 @@ def _add_to_league(owner, league, person, *, replaced_by=None):
     )
 
 
-def _p1317_claim(time_str, precision, *, rank='normal', claim_id='Q1$stmt-1'):
-    return {
+def _time_claim(time_str, precision, *, rank='normal', claim_id='Q1$stmt-1', qualifiers=None):
+    claim = {
         'id': claim_id,
         'rank': rank,
         'mainsnak': {
@@ -61,6 +64,12 @@ def _p1317_claim(time_str, precision, *, rank='normal', claim_id='Q1$stmt-1'):
             },
         },
     }
+    if qualifiers is not None:
+        claim['qualifiers'] = qualifiers
+    return claim
+
+
+_p1317_claim = _time_claim
 
 
 class AliveWatermarkModelTest(TestCase):
@@ -139,6 +148,91 @@ class AliveWatermarkModelTest(TestCase):
         self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 1))
         self.assertEqual(self.person.alive_watermark_precision, 11)
 
+    def test_save_precision_only_update_fields_persists_normalized_date(self):
+        """Regressione #2: salvare solo `alive_watermark_precision` normalizza anche la data su DB."""
+        league = _make_league(
+            self.owner, 'lega-prec-upd', date(2026, 1, 1), date(2026, 9, 13),
+        )
+        person = WikipediaPerson.objects.create(
+            wikidata_id='Q960004',
+            name_it='Precision Only',
+            alive_watermark_date=date(2026, 9, 25),
+            alive_watermark_precision=WikipediaPerson.ALIVE_PRECISION_DAY,
+            alive_watermark_source=WikipediaPerson.ALIVE_SOURCE_MANUAL,
+        )
+        _add_to_league(self.owner, league, person)
+
+        caller_fields = ['alive_watermark_precision']
+        person.alive_watermark_precision = WikipediaPerson.ALIVE_PRECISION_YEAR
+        person.save(update_fields=caller_fields)
+        self.assertEqual(caller_fields, ['alive_watermark_precision'])  # caller list not mutated
+
+        person.refresh_from_db()
+        self.assertEqual(person.alive_watermark_date, date(2026, 1, 1))
+        self.assertEqual(person.alive_watermark_precision, WikipediaPerson.ALIVE_PRECISION_YEAR)
+        today = date(2026, 10, 1)
+        self.assertFalse(person.is_settled_for_league(league, today=today))
+        self.assertIn(person.pk, set(polling_candidates(today=today).values_list('pk', flat=True)))
+
+        # Also works when update_fields is passed as a tuple
+        person.alive_watermark_date = date(2026, 9, 25)
+        person.alive_watermark_precision = WikipediaPerson.ALIVE_PRECISION_MONTH
+        person.save(update_fields=('alive_watermark_precision',))
+        person.refresh_from_db()
+        self.assertEqual(person.alive_watermark_date, date(2026, 9, 1))
+        self.assertEqual(person.alive_watermark_precision, WikipediaPerson.ALIVE_PRECISION_MONTH)
+
+    def test_future_dated_evidence_is_rejected_and_raw_future_db_value_does_not_settle(self):
+        """Regressione #3: date future non sono prova di vita e non risolvono leghe concluse."""
+        today = date(2026, 10, 1)
+        league = _make_league(
+            self.owner, 'lega-future-rej', date(2026, 1, 1), date(2026, 9, 13),
+        )
+        _add_to_league(self.owner, league, self.person)
+
+        for future_date, prec in (
+            (date(2026, 10, 2), 11),
+            (date(2026, 11, 1), 10),
+            (date(2027, 1, 1), 9),
+        ):
+            self.assertFalse(
+                self.person.record_alive_evidence(
+                    future_date, precision=prec, source='wikidata_p1317', today=today,
+                ),
+            )
+        self.person.refresh_from_db()
+        self.assertIsNone(self.person.alive_watermark_date)
+
+        # Even if a future date is forced into the DB, neither Python nor SQL settles the league
+        WikipediaPerson.objects.filter(pk=self.person.pk).update(
+            alive_watermark_date=date(2027, 1, 1),
+            alive_watermark_precision=9,
+        )
+        self.person.refresh_from_db()
+        self.assertFalse(self.person.is_settled_for_league(league, today=today))
+        self.assertIn(self.person.pk, set(polling_candidates(today=today).values_list('pk', flat=True)))
+
+    def test_stale_instance_record_alive_evidence_cannot_overwrite_newer_db_watermark(self):
+        """Regressione #4: scritture da istanze stale non regrediscono il watermark su DB."""
+        today = date(2026, 12, 30)
+        stale = WikipediaPerson.objects.get(pk=self.person.pk)
+        self.assertTrue(
+            self.person.record_alive_evidence(
+                date(2026, 10, 15), precision=11, source='wikidata_p1317', source_id='oct', today=today,
+            ),
+        )
+        self.assertFalse(
+            stale.record_alive_evidence(
+                date(2026, 9, 20), precision=11, source='wikidata_p1317', source_id='sep', today=today,
+            ),
+        )
+        # DB keeps October and stale instance refreshes its watermark fields to October
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(self.person.alive_watermark_source_id, 'oct')
+        self.assertEqual(stale.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(stale.alive_watermark_source_id, 'oct')
+
 
 class ClosedLeaguePrecisionTableTest(TestCase):
     """Copre la tabella di precisione conservativa della issue #96 (`end_date = 2026-09-13`)."""
@@ -146,7 +240,7 @@ class ClosedLeaguePrecisionTableTest(TestCase):
     def setUp(self):
         self.owner = User.objects.create_user('tbl-owner', password='x')
         self.league_end = date(2026, 9, 13)
-        self.today = date(2026, 10, 1)
+        self.today = date(2027, 2, 1)
         self.league = _make_league(
             self.owner, 'lega-2026-09', date(2026, 1, 1), self.league_end,
         )
@@ -159,6 +253,7 @@ class ClosedLeaguePrecisionTableTest(TestCase):
                 ev_date,
                 precision=precision,
                 source=WikipediaPerson.ALIVE_SOURCE_WIKIDATA_P1317,
+                today=self.today,
             )
         return person
 
@@ -211,7 +306,7 @@ class MultiLeagueAndCheckDeathsConvergenceTest(TestCase):
 
     def setUp(self):
         self.owner = User.objects.create_user('ml-owner', password='x')
-        self.today = timezone.now().date()
+        self.today = timezone.localdate()
 
     def test_single_watermark_settles_multiple_historical_closed_leagues(self):
         l_2022 = _make_league(self.owner, 'l-2022', self.today - timedelta(days=1200), self.today - timedelta(days=900))
@@ -253,10 +348,13 @@ class MultiLeagueAndCheckDeathsConvergenceTest(TestCase):
         l_active = _make_league(self.owner, 'l-active', self.today - timedelta(days=30), self.today + timedelta(days=30))
         person = WikipediaPerson.objects.create(wikidata_id='Q962003', name_it='Attiva')
         _add_to_league(self.owner, l_active, person)
-        person.record_alive_evidence(
-            self.today + timedelta(days=400),
-            precision=11,
-            source=WikipediaPerson.ALIVE_SOURCE_MANUAL,
+        self.assertTrue(
+            person.record_alive_evidence(
+                self.today,
+                precision=11,
+                source=WikipediaPerson.ALIVE_SOURCE_MANUAL,
+                today=self.today,
+            ),
         )
         self.assertFalse(person.is_settled_for_league(l_active, today=self.today))
         self.assertEqual(list(polling_candidates(today=self.today)), [person])
@@ -267,6 +365,75 @@ class MultiLeagueAndCheckDeathsConvergenceTest(TestCase):
             call_command('check_deaths', force=True, stdout=StringIO())
             instance.check_deaths_batch.assert_called_once_with(['Q962003'])
             instance.check_alive_evidence_batch.assert_not_called()
+
+    @patch('game.management.commands.check_deaths.WikidataClient')
+    def test_settled_closed_membership_with_active_league_skips_p1317_batch(self, mock_cls):
+        """Regressione #8: persona in lega attiva + chiusa già risolta non entra nella query P1317."""
+        l_closed_settled = _make_league(
+            self.owner, 'l-cl-settled', self.today - timedelta(days=500), self.today - timedelta(days=200),
+        )
+        l_closed_unsettled = _make_league(
+            self.owner, 'l-cl-unsettled', self.today - timedelta(days=300), self.today - timedelta(days=20),
+        )
+        l_active = _make_league(
+            self.owner, 'l-ac-mix', self.today - timedelta(days=10), self.today + timedelta(days=60),
+        )
+        p_settled = WikipediaPerson.objects.create(wikidata_id='Q962020', name_it='Chiusa Risolta')
+        p_unsettled = WikipediaPerson.objects.create(wikidata_id='Q962021', name_it='Chiusa Aperta')
+        _add_to_league(self.owner, l_closed_settled, p_settled)
+        _add_to_league(self.owner, l_active, p_settled)
+        _add_to_league(self.owner, l_closed_unsettled, p_unsettled)
+        _add_to_league(self.owner, l_active, p_unsettled)
+
+        # Watermark settles l_closed_settled (end -200d) but NOT l_closed_unsettled (end -20d)
+        wm = self.today - timedelta(days=50)
+        p_settled.record_alive_evidence(wm, precision=11, source='wikidata_p1317', today=self.today)
+        p_unsettled.record_alive_evidence(wm, precision=11, source='wikidata_p1317', today=self.today)
+
+        instance = mock_cls.return_value
+        instance.check_deaths_batch.return_value = []
+        instance.check_alive_evidence_batch.return_value = {}
+        call_command('check_deaths', force=True, stdout=StringIO())
+
+        checked = set(instance.check_deaths_batch.call_args[0][0])
+        self.assertEqual(checked, {'Q962020', 'Q962021'})
+        instance.check_alive_evidence_batch.assert_called_once_with(['Q962021'], today=self.today)
+
+    @patch('game.management.commands.check_deaths.WikidataClient')
+    def test_concurrent_admin_freeze_during_sparql_blocks_watermark_unless_forced(self, mock_cls):
+        """Regressione #1: freeze concorrente durante SPARQL blocca il salvataggio senza --force."""
+        l_closed = _make_league(
+            self.owner, 'l-freeze-race', self.today - timedelta(days=400), self.today - timedelta(days=100),
+        )
+        person = WikipediaPerson.objects.create(wikidata_id='Q962022', name_it='Freeze Race')
+        _add_to_league(self.owner, l_closed, person)
+        ev_date = self.today - timedelta(days=10)
+
+        def freeze_during_sparql(qids, **kwargs):
+            WikipediaPerson.objects.filter(pk=person.pk).update(data_frozen=True)
+            return {
+                'Q962022': {
+                    'date': ev_date,
+                    'precision': 11,
+                    'source': WikipediaPerson.ALIVE_SOURCE_WIKIDATA_P1317,
+                    'source_id': 'Q962022-race',
+                },
+            }
+
+        instance = mock_cls.return_value
+        instance.check_deaths_batch.return_value = []
+        instance.check_alive_evidence_batch.side_effect = freeze_during_sparql
+
+        # Without --force: freeze during SPARQL must block persisting the watermark
+        call_command('check_deaths', stdout=StringIO())
+        person.refresh_from_db()
+        self.assertTrue(person.data_frozen)
+        self.assertIsNone(person.alive_watermark_date)
+
+        # With --force: maintenance override still persists the watermark
+        call_command('check_deaths', force=True, stdout=StringIO())
+        person.refresh_from_db()
+        self.assertEqual(person.alive_watermark_date, ev_date)
 
     def test_replaced_active_membership_does_not_keep_settled_closed_person_polled(self):
         l_closed = _make_league(self.owner, 'l-cl', self.today - timedelta(days=400), self.today - timedelta(days=100))
@@ -328,7 +495,7 @@ class MultiLeagueAndCheckDeathsConvergenceTest(TestCase):
         self.assertEqual(person.alive_watermark_date, ev_date)
         self.assertEqual(person.alive_watermark_precision, 11)
         self.assertEqual(instance.check_deaths_batch.call_count, 1)
-        instance.check_alive_evidence_batch.assert_called_once_with(['Q962007'])
+        instance.check_alive_evidence_batch.assert_called_once_with(['Q962007'], today=self.today)
 
         # Run 2: person is settled -> no SPARQL call at all, run still recorded healthy
         call_command('check_deaths', force=True, stdout=StringIO())
@@ -406,7 +573,9 @@ class MultiLeagueAndCheckDeathsConvergenceTest(TestCase):
             'name_it': 'LateDeath',
             'death_date': date(2025, 6, 15),
             'death_year': 2025,
-            'claims_cache': {},
+            'claims_cache': {
+                'P570': [_time_claim('+2025-06-15T00:00:00Z', 11, claim_id='Q962011$p570')],
+            },
         }
         with patch('game.push.broadcast_death_notification'), \
                 patch('game.email.broadcast_death_email'):
@@ -433,7 +602,9 @@ class MultiLeagueAndCheckDeathsConvergenceTest(TestCase):
             'name_it': 'YearOnlyDeath',
             'death_date': None,
             'death_year': 2026,
-            'claims_cache': {},
+            'claims_cache': {
+                'P570': [_time_claim('+2026-00-00T00:00:00Z', 9, claim_id='Q962012$p570')],
+            },
         }
         with patch('game.push.broadcast_death_notification'), \
                 patch('game.email.broadcast_death_email'):
@@ -444,6 +615,164 @@ class MultiLeagueAndCheckDeathsConvergenceTest(TestCase):
         self.assertTrue(person.is_settled_for_league(l_2025, today=date(2026, 10, 1)))
         self.assertFalse(person.is_settled_for_league(l_2026, today=date(2026, 10, 1)))
         self.assertEqual(Death.objects.get(person=person).death_date, date(2026, 12, 31))
+
+    def test_sync_person_from_entity_preserves_newer_db_watermark_and_respects_concurrent_freeze(self):
+        """Regressione #1/#4: sync da istanza stale non cancella watermark più recenti né bypassa freeze."""
+        today = date(2026, 12, 30)
+        person = WikipediaPerson.objects.create(wikidata_id='Q962013', name_it='StaleSync')
+        stale = WikipediaPerson.objects.get(pk=person.pk)
+        person.record_alive_evidence(
+            date(2026, 10, 15), precision=11, source='wikidata_p1317', source_id='oct', today=today,
+        )
+
+        client = Mock()
+        client.detect_bonuses.return_value = []
+        client.detect_age_bonus.return_value = False
+
+        # Empty evidence in stale sync must NOT erase October DB watermark
+        sync_person_from_entity(stale, {'name_it': 'StaleSync Updated', 'claims_cache': {}}, client=client, today=today)
+        person.refresh_from_db()
+        self.assertEqual(person.name_it, 'StaleSync Updated')
+        self.assertEqual(person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(person.alive_watermark_source_id, 'oct')
+
+        # Older September evidence in stale sync must NOT overwrite October DB watermark
+        stale_older = WikipediaPerson.objects.get(pk=person.pk)
+        stale_older.alive_watermark_date = None
+        stale_older.alive_watermark_precision = None
+        sync_person_from_entity(
+            stale_older,
+            {
+                'name_it': 'StaleSync Older',
+                'claims_cache': {'P1317': [_time_claim('+2026-09-20T00:00:00Z', 11, claim_id='sep')]},
+            },
+            client=client,
+            today=today,
+        )
+        person.refresh_from_db()
+        self.assertEqual(person.alive_watermark_date, date(2026, 10, 15))
+        self.assertEqual(person.alive_watermark_source_id, 'oct')
+
+        # Newer November evidence advances DB watermark
+        sync_person_from_entity(
+            stale_older,
+            {
+                'name_it': 'StaleSync Newer',
+                'claims_cache': {'P1317': [_time_claim('+2026-11-05T00:00:00Z', 11, claim_id='nov')]},
+            },
+            client=client,
+            today=today,
+        )
+        person.refresh_from_db()
+        self.assertEqual(person.alive_watermark_date, date(2026, 11, 5))
+        self.assertEqual(person.alive_watermark_source_id, 'nov')
+
+        # Concurrent DB freeze blocks stale sync when force=False
+        stale_unfrozen = WikipediaPerson.objects.get(pk=person.pk)
+        WikipediaPerson.objects.filter(pk=person.pk).update(data_frozen=True)
+        sync_person_from_entity(
+            stale_unfrozen,
+            {
+                'name_it': 'Should Not Apply',
+                'claims_cache': {'P1317': [_time_claim('+2026-12-01T00:00:00Z', 11, claim_id='dec')]},
+            },
+            client=client,
+            today=today,
+        )
+        person.refresh_from_db()
+        self.assertEqual(person.name_it, 'StaleSync Newer')
+        self.assertEqual(person.alive_watermark_date, date(2026, 11, 5))
+
+    def test_sync_person_from_entity_uses_only_validated_claims_not_unvalidated_death_fields(self):
+        """Regressione #5/#6/#7: ignora fallback non validati, P570 deprecati/conflittuali/incerti."""
+        today = date(2026, 12, 30)
+        client = Mock()
+        client.detect_bonuses.return_value = []
+        client.detect_age_bonus.return_value = False
+
+        # 1) Deprecated P570 at index 0 (which populates death_date) must not override preferred P570
+        p1 = WikipediaPerson.objects.create(wikidata_id='Q962014', name_it='DeprecatedFirst')
+        entity_dep = {
+            'name_it': 'DeprecatedFirst',
+            'death_date': date(2026, 10, 1),
+            'death_year': 2026,
+            'claims_cache': {
+                'P570': [
+                    _time_claim('+2026-10-01T00:00:00Z', 11, rank='deprecated', claim_id='Q962014$dep'),
+                    _time_claim('+2025-04-01T00:00:00Z', 11, rank='preferred', claim_id='Q962014$pref'),
+                ],
+            },
+        }
+        with patch('game.push.broadcast_death_notification'), \
+                patch('game.email.broadcast_death_email'):
+            sync_person_from_entity(p1, entity_dep, client=client, today=today)
+        p1.refresh_from_db()
+        self.assertEqual(p1.alive_watermark_date, date(2025, 4, 1))
+        self.assertEqual(p1.alive_watermark_source_id, 'Q962014$pref')
+
+        # 2) Sub-year P570 (precision=8) or raw death_date/death_year without claims produces NO watermark
+        p2 = WikipediaPerson.objects.create(wikidata_id='Q962015', name_it='SubYearP570')
+        entity_sub = {
+            'name_it': 'SubYearP570',
+            'death_date': None,
+            'death_year': 2020,
+            'claims_cache': {'P570': [_time_claim('+2020-00-00T00:00:00Z', 8, claim_id='Q962015$dec')]},
+        }
+        with patch('game.push.broadcast_death_notification'), \
+                patch('game.email.broadcast_death_email'):
+            sync_person_from_entity(p2, entity_sub, client=client, today=today)
+        p2.refresh_from_db()
+        self.assertIsNone(p2.alive_watermark_date)
+
+        p3 = WikipediaPerson.objects.create(wikidata_id='Q962016', name_it='RawDeathOnly')
+        with patch('game.push.broadcast_death_notification'), \
+                patch('game.email.broadcast_death_email'):
+            sync_person_from_entity(
+                p3,
+                {'name_it': 'RawDeathOnly', 'death_date': date(2026, 10, 1), 'death_year': 2026, 'claims_cache': {}},
+                client=client,
+                today=today,
+            )
+        p3.refresh_from_db()
+        self.assertIsNone(p3.alive_watermark_date)
+
+        # 3) Conflicting normal-rank P570 claims (March 2024 vs June 2025) record March 2024, not June 2025
+        l_2024 = _make_league(self.owner, 'l-2024-conflict', date(2024, 1, 1), date(2024, 12, 31))
+        p4 = WikipediaPerson.objects.create(wikidata_id='Q962017', name_it='ConflictingP570')
+        entity_conflict = {
+            'name_it': 'ConflictingP570',
+            'death_date': date(2025, 6, 15),
+            'death_year': 2025,
+            'claims_cache': {
+                'P570': [
+                    _time_claim('+2025-06-15T00:00:00Z', 11, claim_id='Q962017$late'),
+                    _time_claim('+2024-03-10T00:00:00Z', 11, claim_id='Q962017$early'),
+                ],
+            },
+        }
+        with patch('game.push.broadcast_death_notification'), \
+                patch('game.email.broadcast_death_email'):
+            sync_person_from_entity(p4, entity_conflict, client=client, today=today)
+        p4.refresh_from_db()
+        self.assertEqual(p4.alive_watermark_date, date(2024, 3, 10))
+        self.assertFalse(p4.is_settled_for_league(l_2024, today=today))
+
+        # 4) Uncertain P1480 circa claim does not advance watermark
+        p5 = WikipediaPerson.objects.create(wikidata_id='Q962018', name_it='CircaClaim')
+        circa_qual = {'P1480': [{'snaktype': 'value', 'datavalue': {'type': 'wikibase-entityid', 'value': {'id': 'Q5727902'}}}]}
+        sync_person_from_entity(
+            p5,
+            {
+                'name_it': 'CircaClaim',
+                'claims_cache': {
+                    'P1317': [_time_claim('+2026-10-01T00:00:00Z', 11, qualifiers=circa_qual)],
+                },
+            },
+            client=client,
+            today=today,
+        )
+        p5.refresh_from_db()
+        self.assertIsNone(p5.alive_watermark_date)
 
 
 class AliveEvidencePropertyInvariantsTest(TestCase):
@@ -485,6 +814,7 @@ class AliveEvidencePropertyInvariantsTest(TestCase):
 
     def test_property_watermark_monotonicity_over_random_streams(self):
         rng = random.Random(960913)
+        today = date(2026, 10, 15)
         for trial in range(100):
             person = WikipediaPerson(wikidata_id=f'Q97{trial:04d}', name_it='Prop')
             expected_max = None
@@ -493,10 +823,11 @@ class AliveEvidencePropertyInvariantsTest(TestCase):
                 raw = date(rng.randint(2018, 2028), rng.randint(1, 12), rng.randint(1, 28))
                 precision = rng.choice([7, 8, 9, 10, 11, 12])
                 person.record_alive_evidence(
-                    raw, precision=precision, source='wikidata_p1317', source_id=f's{step}', save=False,
+                    raw, precision=precision, source='wikidata_p1317', source_id=f's{step}',
+                    save=False, today=today,
                 )
                 norm = conservative_earliest_date(raw, precision)
-                if norm is not None and (expected_max is None or norm > expected_max):
+                if norm is not None and norm[0] <= today and (expected_max is None or norm > expected_max):
                     expected_max = norm
                 cur = (
                     (person.alive_watermark_date, person.alive_watermark_precision)
@@ -505,6 +836,8 @@ class AliveEvidencePropertyInvariantsTest(TestCase):
                 if prev is not None:
                     self.assertIsNotNone(cur)
                     self.assertGreaterEqual(cur, prev)
+                if cur is not None:
+                    self.assertLessEqual(cur[0], today)
                 self.assertEqual(cur, expected_max)
                 prev = cur
 
@@ -529,19 +862,26 @@ class AliveEvidencePropertyInvariantsTest(TestCase):
                 is_dead=rng.random() < 0.15,
                 data_frozen=rng.random() < 0.15,
             )
-            wm_mode = rng.choice(['none', 'day', 'month', 'year', 'null_prec', 'subyear'])
+            wm_mode = rng.choice(['none', 'day', 'month', 'year', 'null_prec', 'subyear', 'future'])
             if wm_mode in ('day', 'month', 'year'):
                 prec = {'day': 11, 'month': 10, 'year': 9}[wm_mode]
-                ev_date = date(rng.randint(2020, 2027), rng.randint(1, 12), rng.randint(1, 28))
-                person.record_alive_evidence(ev_date, precision=prec, source='wikidata_p1317')
+                ev_date = date(rng.randint(2020, 2026), rng.randint(1, 12), rng.randint(1, 28))
+                person.record_alive_evidence(
+                    ev_date, precision=prec, source='wikidata_p1317', today=today,
+                )
             elif wm_mode == 'null_prec':
                 WikipediaPerson.objects.filter(pk=person.pk).update(
-                    alive_watermark_date=date(2027, 1, 1), alive_watermark_precision=None,
+                    alive_watermark_date=date(2026, 5, 1), alive_watermark_precision=None,
                 )
                 person.refresh_from_db()
             elif wm_mode == 'subyear':
                 WikipediaPerson.objects.filter(pk=person.pk).update(
-                    alive_watermark_date=date(2027, 1, 1), alive_watermark_precision=8,
+                    alive_watermark_date=date(2026, 5, 1), alive_watermark_precision=8,
+                )
+                person.refresh_from_db()
+            elif wm_mode == 'future':
+                WikipediaPerson.objects.filter(pk=person.pk).update(
+                    alive_watermark_date=date(2027, 1, 1), alive_watermark_precision=11,
                 )
                 person.refresh_from_db()
 
@@ -564,9 +904,11 @@ class AliveEvidencePropertyInvariantsTest(TestCase):
             memberships_by_person[person.pk] = active_leagues
             persons.append(person)
 
+        all_pks = [p.pk for p in persons]
         for league_filter in [None, leagues[0], leagues[2], leagues[4]]:
             for force in (False, True):
                 expected = set()
+                expected_closed_unsettled = set()
                 for p in persons:
                     if p.is_dead:
                         continue
@@ -578,6 +920,11 @@ class AliveEvidencePropertyInvariantsTest(TestCase):
                     ]
                     if any(not p.is_settled_for_league(l, today=today) for l in scoped_leagues):
                         expected.add(p.pk)
+                    if any(
+                        l.end_date < today and not p.is_settled_for_league(l, today=today)
+                        for l in scoped_leagues
+                    ):
+                        expected_closed_unsettled.add(p.pk)
                 actual = set(
                     polling_candidates(league=league_filter, force=force, today=today)
                     .values_list('pk', flat=True)
@@ -585,4 +932,13 @@ class AliveEvidencePropertyInvariantsTest(TestCase):
                 self.assertEqual(
                     actual, expected,
                     f'SQL vs Oracle mismatch for league={league_filter}, force={force}',
+                )
+                actual_closed = set(
+                    unsettled_closed_candidates(
+                        all_pks, league=league_filter, force=force, today=today,
+                    ).values_list('pk', flat=True)
+                )
+                self.assertEqual(
+                    actual_closed, expected_closed_unsettled,
+                    f'Closed unsettled SQL vs Oracle mismatch for league={league_filter}, force={force}',
                 )

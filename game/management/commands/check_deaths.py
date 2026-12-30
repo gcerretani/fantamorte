@@ -14,6 +14,24 @@ from wikidata_api.client import WikidataClient
 logger = logging.getLogger(__name__)
 
 
+def _valid_watermark_q(today):
+    return Q(
+        alive_watermark_date__isnull=False,
+        alive_watermark_date__lte=today,
+        alive_watermark_precision__isnull=False,
+        alive_watermark_precision__gte=WikipediaPerson.ALIVE_PRECISION_YEAR,
+    )
+
+
+def _invalid_watermark_q(today):
+    return (
+        Q(alive_watermark_date__isnull=True)
+        | Q(alive_watermark_date__gt=today)
+        | Q(alive_watermark_precision__isnull=True)
+        | Q(alive_watermark_precision__lt=WikipediaPerson.ALIVE_PRECISION_YEAR)
+    )
+
+
 def polling_candidates(league=None, *, force=False, today=None):
     """Persone vive che necessitano ancora del controllo decessi.
 
@@ -21,11 +39,11 @@ def polling_candidates(league=None, *, force=False, today=None):
       controllate come sempre.
     - Per le leghe concluse (`end_date < today`), una partecipazione viene
       saltata solo se esiste una prova di vita affidabile e conservativa
-      strettamente successiva a `league.end_date`.
+      strettamente successiva a `league.end_date` (e non nel futuro).
     - Una persona presente in più leghe resta candidata finché almeno una
       delle sue leghe (o quella filtrata da `--league`) non è risolta.
     """
-    today = today or timezone.now().date()
+    today = today or timezone.localdate()
     memberships = TeamMember.objects.filter(
         person=OuterRef('pk'),
         replaced_by__isnull=True,
@@ -37,20 +55,35 @@ def polling_candidates(league=None, *, force=False, today=None):
         Q(team__league__end_date__gte=today)
         | Q(team__league__end_date__gte=OuterRef('alive_watermark_date'))
     )
-    has_valid_watermark = Q(
-        alive_watermark_date__isnull=False,
-        alive_watermark_precision__isnull=False,
-        alive_watermark_precision__gte=WikipediaPerson.ALIVE_PRECISION_YEAR,
-    )
-    lacks_valid_watermark = (
-        Q(alive_watermark_date__isnull=True)
-        | Q(alive_watermark_precision__isnull=True)
-        | Q(alive_watermark_precision__lt=WikipediaPerson.ALIVE_PRECISION_YEAR)
-    )
 
     qs = WikipediaPerson.objects.filter(is_dead=False).filter(
-        (lacks_valid_watermark & Exists(memberships))
-        | (has_valid_watermark & Exists(unsettled_with_watermark))
+        (_invalid_watermark_q(today) & Exists(memberships))
+        | (_valid_watermark_q(today) & Exists(unsettled_with_watermark))
+    )
+    if not force:
+        qs = qs.exclude(data_frozen=True)
+    return qs
+
+
+def unsettled_closed_candidates(pks, league=None, *, force=False, today=None):
+    """Persone vive selezionate con almeno una lega conclusa non ancora risolta."""
+    if not pks:
+        return WikipediaPerson.objects.none()
+    today = today or timezone.localdate()
+    closed_memberships = TeamMember.objects.filter(
+        person=OuterRef('pk'),
+        replaced_by__isnull=True,
+        team__league__end_date__lt=today,
+    )
+    if league is not None:
+        closed_memberships = closed_memberships.filter(team__league=league)
+
+    unsettled_closed = closed_memberships.filter(
+        team__league__end_date__gte=OuterRef('alive_watermark_date')
+    )
+    qs = WikipediaPerson.objects.filter(pk__in=pks, is_dead=False).filter(
+        (_invalid_watermark_q(today) & Exists(closed_memberships))
+        | (_valid_watermark_q(today) & Exists(unsettled_closed))
     )
     if not force:
         qs = qs.exclude(data_frozen=True)
@@ -77,7 +110,7 @@ class Command(BaseCommand):
         slug = options.get('league')
         autoconfirm = not options['no_autoconfirm']
         client = WikidataClient()
-        today = timezone.now().date()
+        today = timezone.localdate()
 
         league = None
         if slug:
@@ -158,21 +191,16 @@ class Command(BaseCommand):
 
         non_dead_pks = [pk for pk, qid in selected if qid not in dead_ids]
         if non_dead_pks:
-            closed_memberships = TeamMember.objects.filter(
-                person=OuterRef('pk'),
-                replaced_by__isnull=True,
-                team__league__end_date__lt=today,
-            )
-            if league is not None:
-                closed_memberships = closed_memberships.filter(team__league=league)
             closed_persons = list(
-                WikipediaPerson.objects.filter(pk__in=non_dead_pks)
-                .filter(Exists(closed_memberships))
+                unsettled_closed_candidates(
+                    non_dead_pks, league=league, force=force, today=today,
+                )
             )
             if closed_persons:
                 try:
                     evidence_by_qid = client.check_alive_evidence_batch(
-                        [p.wikidata_id for p in closed_persons]
+                        [p.wikidata_id for p in closed_persons],
+                        today=today,
                     )
                 except Exception as e:
                     logger.warning('Errore SPARQL prova di vita (P1317): %s', e)
@@ -187,6 +215,8 @@ class Command(BaseCommand):
                                 source=ev.get('source', WikipediaPerson.ALIVE_SOURCE_WIKIDATA_P1317),
                                 source_id=ev.get('source_id', ''),
                                 save=True,
+                                respect_frozen=not force,
+                                today=today,
                             )
 
         if not dry_run:

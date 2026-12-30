@@ -26,6 +26,12 @@ class WikipediaPerson(models.Model):
     ALIVE_SOURCE_WIKIDATA_P1317 = ALIVE_SOURCE_WIKIDATA_P1317
     ALIVE_SOURCE_WIKIDATA_P570 = ALIVE_SOURCE_WIKIDATA_P570
     ALIVE_SOURCE_MANUAL = 'manual'
+    ALIVE_WATERMARK_FIELDS = (
+        'alive_watermark_date',
+        'alive_watermark_precision',
+        'alive_watermark_source',
+        'alive_watermark_source_id',
+    )
 
     wikidata_id = models.CharField(max_length=20, unique=True)
     name_it = models.CharField(max_length=300)
@@ -79,6 +85,9 @@ class WikipediaPerson(models.Model):
 
     def save(self, *args, **kwargs):
         update_fields = kwargs.get('update_fields')
+        if update_fields is not None:
+            update_fields = tuple(update_fields)
+            kwargs['update_fields'] = update_fields
         touches_watermark = (
             update_fields is None
             or 'alive_watermark_date' in update_fields
@@ -94,6 +103,14 @@ class WikipediaPerson(models.Model):
             )
             if normalized is not None:
                 self.alive_watermark_date, self.alive_watermark_precision = normalized
+                if update_fields is not None:
+                    kwargs['update_fields'] = list(
+                        dict.fromkeys([
+                            *update_fields,
+                            'alive_watermark_date',
+                            'alive_watermark_precision',
+                        ])
+                    )
         super().save(*args, **kwargs)
 
     def effective_alive_watermark_date(self):
@@ -105,11 +122,11 @@ class WikipediaPerson(models.Model):
 
     def is_settled_for_league(self, league, today=None):
         """True se una lega conclusa è risolta da una prova di vita successiva a `end_date`."""
-        today = today or timezone.now().date()
+        today = today or timezone.localdate()
         if today <= league.end_date:
             return False
         watermark = self.effective_alive_watermark_date()
-        return watermark is not None and watermark > league.end_date
+        return watermark is not None and watermark <= today and watermark > league.end_date
 
     def record_alive_evidence(
         self,
@@ -119,16 +136,61 @@ class WikipediaPerson(models.Model):
         source='',
         source_id='',
         save=True,
+        respect_frozen=False,
+        today=None,
     ):
         """Avanza in modo monotono il watermark di prova di vita.
 
         Ritorna True se il watermark è avanzato, False se l'evidenza non è
-        utilizzabile o non è più forte di quella già salvata.
+        utilizzabile, è nel futuro rispetto alla data locale corrente, è
+        bloccata da `data_frozen` (`respect_frozen=True`) o non è più forte
+        di quella già salvata.
         """
         normalized = conservative_earliest_date(evidence_date, precision)
         if normalized is None:
             return False
         new_date, new_prec = normalized
+        today = today or timezone.localdate()
+        if new_date > today:
+            return False
+        src = (source or '')[:40]
+        src_id = (source_id or '')[:120]
+
+        if save and self.pk is not None:
+            weaker_watermark = (
+                models.Q(alive_watermark_date__isnull=True)
+                | models.Q(alive_watermark_precision__isnull=True)
+                | models.Q(alive_watermark_precision__lt=self.ALIVE_PRECISION_YEAR)
+                | models.Q(alive_watermark_date__lt=new_date)
+                | models.Q(alive_watermark_date=new_date, alive_watermark_precision__lt=new_prec)
+            )
+            qs = WikipediaPerson.objects.filter(pk=self.pk).filter(weaker_watermark)
+            if respect_frozen:
+                qs = qs.filter(data_frozen=False)
+            updated = qs.update(
+                alive_watermark_date=new_date,
+                alive_watermark_precision=new_prec,
+                alive_watermark_source=src,
+                alive_watermark_source_id=src_id,
+            )
+            if not updated:
+                row = (
+                    WikipediaPerson.objects.filter(pk=self.pk)
+                    .values(*self.ALIVE_WATERMARK_FIELDS)
+                    .first()
+                )
+                if row is not None:
+                    for field in self.ALIVE_WATERMARK_FIELDS:
+                        setattr(self, field, row[field])
+                return False
+            self.alive_watermark_date = new_date
+            self.alive_watermark_precision = new_prec
+            self.alive_watermark_source = src
+            self.alive_watermark_source_id = src_id
+            return True
+
+        if respect_frozen and self.data_frozen:
+            return False
         current = conservative_earliest_date(
             self.alive_watermark_date, self.alive_watermark_precision,
         )
@@ -136,15 +198,10 @@ class WikipediaPerson(models.Model):
             return False
         self.alive_watermark_date = new_date
         self.alive_watermark_precision = new_prec
-        self.alive_watermark_source = (source or '')[:40]
-        self.alive_watermark_source_id = (source_id or '')[:120]
+        self.alive_watermark_source = src
+        self.alive_watermark_source_id = src_id
         if save:
-            self.save(update_fields=[
-                'alive_watermark_date',
-                'alive_watermark_precision',
-                'alive_watermark_source',
-                'alive_watermark_source_id',
-            ])
+            self.save()
         return True
 
     def get_age_at_death(self):
