@@ -130,6 +130,59 @@ class ParseDateClaimTest(TestCase):
         self.assertIsNone(result_year)
 
 
+class RankedDateClaimTest(TestCase):
+    def _claim(self, value, precision, rank='normal'):
+        return {'rank': rank, 'mainsnak': {
+            'snaktype': 'value',
+            'datavalue': {'value': {'time': '+' + value + 'T00:00:00Z',
+                                    'precision': precision}},
+        }}
+
+    def _entity(self, claims):
+        data = {'entities': {'Q42': {'claims': claims}}}
+        with patch.object(WikidataClient, '_get', return_value=data):
+            return WikidataClient().get_entity('Q42')
+
+    def test_rango_prima_della_precisione(self):
+        claims = [
+            self._claim('1990-01-01', 11, 'deprecated'),
+            self._claim('2024-01-01', 11),
+            self._claim('2025-05-00', 10, 'preferred'),
+        ]
+        for ordered in (claims, list(reversed(claims))):
+            result = self._entity({'P570': ordered})
+            self.assertIsNone(result['death_date'])
+            self.assertEqual(result['death_year'], 2025)
+            self.assertEqual(result['death_precision'], 10)
+            self.assertEqual(result['death_time'], '+2025-05-00T00:00:00Z')
+            self.assertEqual(result['death_rank'], 'preferred')
+            self.assertEqual(result['claims_cache']['P570'], ordered)
+
+    def test_a_parita_di_rango_sceglie_la_data_valida_piu_precisa(self):
+        claims = [self._claim('2022-00-00', 9), self._claim('2022-03-04', 11),
+                  self._claim('2021-00-00', 11, 'preferred')]
+        result = self._entity({'P569': claims[:1], 'P570': claims})
+        self.assertIsNone(result['birth_date'])
+        self.assertEqual(result['birth_precision'], 9)
+        self.assertEqual(result['death_date'], date(2022, 3, 4))
+        self.assertEqual(result['death_precision'], 11)
+
+    def test_ordine_stabile_a_parita_di_precisione_e_rango(self):
+        first = self._claim('2022-02-01', 11)
+        last = self._claim('2022-02-02', 11)
+        for values in ([first, last], [last, first]):
+            self.assertEqual(self._entity({'P569': values})['birth_date'], date(2022, 2, 2))
+
+    def test_scartati_deprecati_e_valori_non_validi(self):
+        claims = [self._claim('2000-01-01', 11, 'deprecated'),
+                  self._claim('2001-02-30', 11), self._claim('2002-15-00', 10),
+                  {'mainsnak': {'snaktype': 'somevalue'}}]
+        result = self._entity({'P570': claims})
+        self.assertIsNone(result['death_date'])
+        self.assertIsNone(result['death_year'])
+        self.assertIsNone(result['death_precision'])
+
+
 class HierarchicalBonusCheckTest(TestCase):
     """_check_wikidata_bonus: match esatto in cache, poi gerarchico via SPARQL."""
 

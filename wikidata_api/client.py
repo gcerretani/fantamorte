@@ -4,11 +4,20 @@ import threading
 import time
 import requests
 from datetime import date
+from typing import NamedTuple
 from django.conf import settings
 from django.core.cache import cache
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from . import sparql as sparql_templates
+
+
+class DateClaim(NamedTuple):
+    day: date | None = None
+    year: int | None = None
+    time: str | None = None
+    precision: int | None = None
+    rank: str | None = None
 
 
 logger = logging.getLogger(__name__)
@@ -231,8 +240,8 @@ class WikidataClient:
             or ''
         )
 
-        birth_date, birth_year = self._parse_date_claim(claims.get('P569', []))
-        death_date, death_year = self._parse_date_claim(claims.get('P570', []))
+        birth = self._select_date_claim(claims.get('P569', []))
+        death = self._select_date_claim(claims.get('P570', []))
 
         sitelinks = entity.get('sitelinks', {})
         wiki_title = sitelinks.get('itwiki', {}).get('title', '')
@@ -257,10 +266,16 @@ class WikidataClient:
             'name_it': name_it,
             'name_en': name_en,
             'description_it': description_it,
-            'birth_date': birth_date,
-            'birth_year': birth_year,
-            'death_date': death_date,
-            'death_year': death_year,
+            'birth_date': birth.day,
+            'birth_year': birth.year,
+            'birth_precision': birth.precision,
+            'birth_time': birth.time,
+            'birth_rank': birth.rank,
+            'death_date': death.day,
+            'death_year': death.year,
+            'death_precision': death.precision,
+            'death_time': death.time,
+            'death_rank': death.rank,
             'wikipedia_url_it': wikipedia_url,
             'wiki_title_it': wiki_title,
             'image_url': image_url,
@@ -387,31 +402,36 @@ class WikidataClient:
         return labels
 
     def _parse_date_claim(self, claim_list):
-        if not claim_list:
-            return None, None
-        snak = claim_list[0].get('mainsnak', {})
-        if snak.get('snaktype') != 'value':
-            return None, None
-        dv = snak.get('datavalue', {}).get('value', {})
-        time_str = dv.get('time', '')
-        precision = dv.get('precision', 0)
-        if not time_str:
-            return None, None
-        # format: +YYYY-MM-DDTHH:MM:SSZ or +YYYY-00-00T...
-        time_str = time_str.lstrip('+').split('T')[0]
-        parts = time_str.split('-')
-        try:
-            year = int(parts[0])
-        except (ValueError, IndexError):
-            return None, None
-        if precision >= 11 and len(parts) == 3:
+        selected = self._select_date_claim(claim_list)
+        return selected.day, selected.year
+
+    @staticmethod
+    def _select_date_claim(claim_list):
+        """Preferisci il rango, poi la precisione e infine la data originale."""
+        candidates = []
+        for claim in claim_list:
+            rank = claim.get('rank', 'normal')
+            snak = claim.get('mainsnak', {})
+            if rank not in ('preferred', 'normal') or snak.get('snaktype') != 'value':
+                continue
+            value = snak.get('datavalue', {}).get('value')
+            if not isinstance(value, dict):
+                continue
+            raw = value.get('time')
+            precision = value.get('precision')
+            if not isinstance(raw, str) or not isinstance(precision, int) or precision < 9:
+                continue
             try:
-                month = int(parts[1]) or 1
-                day = int(parts[2]) or 1
-                return date(year, month, day), year
+                year, month, day = map(int, raw.lstrip('+').split('T')[0].split('-'))
+                if not 1 <= year <= 9999 or (precision >= 10 and not 1 <= month <= 12):
+                    continue
+                exact = date(year, month, day) if precision >= 11 else None
             except ValueError:
-                pass
-        return None, year
+                continue
+            candidates.append(DateClaim(exact, year, raw, precision, rank))
+
+        return max(candidates, default=DateClaim(),
+                   key=lambda c: (c.rank == 'preferred', c.precision, c.time))
 
     # Dimensione massima del blocco `VALUES` per richiesta. Il POST toglie il
     # tetto di lunghezza dell'URI, ma una query con migliaia di QID nel

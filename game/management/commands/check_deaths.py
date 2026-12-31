@@ -2,9 +2,10 @@
 import math
 
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Q
 from django.utils import timezone
 
-from game.models import League, SiteSettings, WikipediaPerson
+from game.models import Death, League, SiteSettings, WikipediaPerson
 from game.monitoring import record_death_check_failure, record_death_check_success
 from game.person_sync import sync_person_from_entity
 from wikidata_api.client import WikidataClient
@@ -32,8 +33,13 @@ class Command(BaseCommand):
         client = WikidataClient()
 
         active_persons = WikipediaPerson.objects.filter(
+            # Ripeti la verifica finché Wikidata non indica anche il giorno.
+            Q(is_dead=False) | (
+                Q(death_date__isnull=True, death_year__isnull=False)
+                & ~Q(death__source=Death.SOURCE_MANUAL)
+            ),
+            team_members__isnull=False,
             team_members__replaced_by__isnull=True,
-            is_dead=False,
         ).distinct()
         if slug:
             league = League.objects.filter(slug=slug).first()

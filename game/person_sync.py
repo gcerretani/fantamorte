@@ -1,6 +1,5 @@
 """Sincronizzazione unica di una WikipediaPerson da Wikidata."""
 import logging
-from datetime import date as date_cls
 
 from django.utils import timezone
 
@@ -85,6 +84,11 @@ def sync_person_from_entity(person, entity, *, client, autoconfirm=True, force=F
     if person.pk and person.data_frozen and not force:
         return getattr(person, 'death', None), False
 
+    # Una data parziale esplicita sostituisce una vecchia stima, mentre
+    # un claim assente non deve cancellare dati già acquisiti.
+    for event in ('birth', 'death'):
+        if entity.get(f'{event}_precision') in (9, 10):
+            setattr(person, f'{event}_date', None)
     for field in ENTITY_FIELDS:
         new_value = entity.get(field)
         if new_value is None:
@@ -99,12 +103,21 @@ def sync_person_from_entity(person, entity, *, client, autoconfirm=True, force=F
     if not person.is_dead:
         return None, False
 
-    year_for_death = (person.death_date or date_cls(person.death_year, 1, 1)).year
+    if person.death_date is None:
+        # Niente giorno fittizio per classifica, mese jolly o notifiche.
+        # Una conferma automatica ottenuta in precedenza non è più valida.
+        death = getattr(person, 'death', None)
+        if death and death.source == Death.SOURCE_WIKIDATA and death.is_confirmed:
+            death.is_confirmed = False
+            death.confirmed_at = None
+            death.save(update_fields=['is_confirmed', 'confirmed_at'])
+        return death, False
+
     confirmation_time = timezone.now() if autoconfirm else None
     death, created = Death.objects.get_or_create(
         person=person,
         defaults={
-            'death_date': person.death_date or date_cls(year_for_death, 12, 31),
+            'death_date': person.death_date,
             'death_age': person.get_age_at_death(),
             'source': Death.SOURCE_WIKIDATA,
             'is_confirmed': autoconfirm,
@@ -113,7 +126,7 @@ def sync_person_from_entity(person, entity, *, client, autoconfirm=True, force=F
     )
 
     if not created:
-        expected_date = person.death_date or date_cls(year_for_death, 12, 31)
+        expected_date = person.death_date
         expected_age = person.get_age_at_death()
         update_fields = []
         if death.death_date != expected_date:
