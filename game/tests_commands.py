@@ -74,6 +74,28 @@ class CheckDeathsAutoconfirmTest(CheckDeathsTestCase):
     @patch('game.push.broadcast_death_notification')
     @patch('game.email.broadcast_death_email')
     @patch('game.management.commands.check_deaths.WikidataClient')
+    def test_partial_date_rechecked_until_day_is_known(self, mock_class, mock_email, mock_push):
+        client = self._mock_client(mock_class, self.death_date)
+        partial = dict(client.get_entity.return_value, death_date=None, death_precision=9)
+        client.get_entity.side_effect = [partial, client.get_entity.return_value]
+        call_command('check_deaths')
+        self.person.refresh_from_db()
+        self.assertTrue(self.person.is_dead)
+        self.assertIsNone(self.person.death_date)
+        self.assertEqual(self.person.death_year, self.death_date.year)
+        self.assertFalse(Death.objects.filter(person=self.person).exists())
+        mock_email.assert_not_called()
+        mock_push.assert_not_called()
+        call_command('check_deaths')
+        death = Death.objects.get(person=self.person)
+        self.assertEqual(death.death_date, self.death_date)
+        self.assertTrue(death.is_confirmed)
+        mock_email.assert_called_once_with(death)
+        mock_push.assert_called_once_with(death)
+
+    @patch('game.push.broadcast_death_notification')
+    @patch('game.email.broadcast_death_email')
+    @patch('game.management.commands.check_deaths.WikidataClient')
     def test_decesso_rilevato_crea_death_confermata_e_scatena_i_broadcast(
         self, mock_client_class, mock_email, mock_push,
     ):

@@ -22,6 +22,37 @@ class AutomaticDeathConfirmationTimestampTest(TestCase):
             'claims_cache': {},
         }
 
+    def test_partial_death_is_not_scored_or_promoted(self):
+        person = WikipediaPerson.objects.create(
+            wikidata_id='Q990098', name_it='Persona Test',
+            death_date=date(2026, 12, 31), death_year=2026, is_dead=True,
+        )
+        death = Death.objects.create(
+            person=person, death_date=person.death_date, is_confirmed=True,
+            source=Death.SOURCE_WIKIDATA,
+        )
+        partial = dict(self._entity(), death_date=None, death_precision=9)
+        sync_person_from_entity(person, partial, client=self._client())
+        person.refresh_from_db()
+        death.refresh_from_db()
+        self.assertIsNone(person.death_date)
+        self.assertFalse(death.is_confirmed)
+        self.assertIsNone(death.confirmed_at)
+
+    def test_partial_claim_does_not_replace_a_manual_death(self):
+        person = WikipediaPerson.objects.create(
+            wikidata_id='Q990099', name_it='Persona Test', is_dead=True,
+        )
+        death = Death.objects.create(
+            person=person, death_date=date(2026, 2, 3), is_confirmed=True,
+            source=Death.SOURCE_MANUAL,
+        )
+        partial = dict(self._entity(), death_date=None, death_precision=10)
+        sync_person_from_entity(person, partial, client=self._client())
+        death.refresh_from_db()
+        self.assertEqual(death.death_date, date(2026, 2, 3))
+        self.assertTrue(death.is_confirmed)
+
     def test_new_autoconfirmed_death_has_confirmed_at(self):
         person = WikipediaPerson.objects.create(
             wikidata_id='Q991001', name_it='Persona Test',
